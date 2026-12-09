@@ -21,7 +21,8 @@ Pairs == Rows \X Values
 Clients == Nodes \X Sessions
 NodeClients(n) == {<<n, s>> : s \in Sessions}
 NoTxn == -1
-NoClient == <<NoTxn, NoTxn>>
+\* A third element keeps this sentinel outside Nodes \X Sessions.
+NoClient == <<NoTxn, NoTxn, NoTxn>>
 Stages == 0..7
 \* 0 None, 1 DeleteOnly, 2 WriteOnly, 3 WriteReorganization/Running,
 \* 4 ReadyToMerge, 5 Merging, 6 Inapplicable, 7 Public.
@@ -206,7 +207,7 @@ ApplyCommit(c, r, v) ==
        ELSE IF ver = 2 THEN
            /\ normalIndex' = normalIndex
            /\ tempIndex' = TempWrite(
-                  TempWrite(tempIndex, r, old, "dDelete"), r, v, "dAdd")
+                  TempWrite(tempIndex, r, old, "bDelete"), r, v, "bAdd")
        ELSE IF ver = 3 THEN
            /\ normalIndex' = normalIndex
            /\ tempIndex' = TempWrite(
@@ -315,8 +316,8 @@ PublishMerging ==
 \* The worker makes one pass over temporary index keys. This model keeps the
 \* latest record per row/value and permits any order between distinct pairs.
 \* Replaying a b* record and removing it is one atomic KV transaction. m*
-\* records were already double written; d* came from DeleteOnly or WriteOnly
-\* before the snapshot and are discarded.
+\* records were already double written; d* came from DeleteOnly and are
+\* discarded.
 MergePair(p) ==
     /\ stage = 5
     /\ ~ddlRejected
