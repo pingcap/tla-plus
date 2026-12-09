@@ -2,10 +2,12 @@
 EXTENDS Integers, FiniteSets, TLC
 
 \* A bounded, single-index abstraction of TiDB fast add-index.
+\* PreFixWriteOnlyBackfill=TRUE models the bug fixed by pingcap/tidb#74297.
 \* Each row has either one indexed value or no row. A pair is <<row, value>>.
 CONSTANTS Nodes, Sessions, Rows, Values, NoValue, EnableMDL,
           UniqueIndex, SkipUniqueCheck, TxnMode, CommitMode,
-          SkipReadyBarrier, SkipSchemaCheck, SkipAsyncWindow
+          SkipReadyBarrier, SkipSchemaCheck, SkipAsyncWindow,
+          PreFixWriteOnlyBackfill
 ASSUME /\ Nodes # {} /\ Sessions # {} /\ Rows # {} /\ Values # {}
        /\ NoValue \notin Values
        /\ EnableMDL \in BOOLEAN
@@ -16,6 +18,7 @@ ASSUME /\ Nodes # {} /\ Sessions # {} /\ Rows # {} /\ Values # {}
        /\ SkipReadyBarrier \in BOOLEAN
        /\ SkipSchemaCheck \in BOOLEAN
        /\ SkipAsyncWindow \in BOOLEAN
+       /\ PreFixWriteOnlyBackfill \in BOOLEAN
 
 Pairs == Rows \X Values
 Clients == Nodes \X Sessions
@@ -51,6 +54,8 @@ IndexPut(i, r, v) ==
 IndexDelete(i, r, v) == i \ PairFor(r, v)
 TempWrite(t, r, v, mark) ==
     IF v = NoValue THEN t ELSE [t EXCEPT ![<<r, v>>] = mark]
+WriteOnlyDeleteMark == IF PreFixWriteOnlyBackfill THEN "bDelete" ELSE "dDelete"
+WriteOnlyAddMark == IF PreFixWriteOnlyBackfill THEN "bAdd" ELSE "dAdd"
 ExpectedIndex == UNION {PairFor(r, rows[r]) : r \in Rows}
 AllAcknowledged == \A n \in Nodes : acknowledged[n] = stage
 TempLive(r, v) == tempIndex[<<r, v>>] \in {"dAdd", "bAdd", "mAdd"}
@@ -207,7 +212,8 @@ ApplyCommit(c, r, v) ==
        ELSE IF ver = 2 THEN
            /\ normalIndex' = normalIndex
            /\ tempIndex' = TempWrite(
-                  TempWrite(tempIndex, r, old, "bDelete"), r, v, "bAdd")
+                  TempWrite(tempIndex, r, old, WriteOnlyDeleteMark),
+                  r, v, WriteOnlyAddMark)
        ELSE IF ver = 3 THEN
            /\ normalIndex' = normalIndex
            /\ tempIndex' = TempWrite(
@@ -316,8 +322,8 @@ PublishMerging ==
 \* The worker makes one pass over temporary index keys. This model keeps the
 \* latest record per row/value and permits any order between distinct pairs.
 \* Replaying a b* record and removing it is one atomic KV transaction. m*
-\* records were already double written; d* came from DeleteOnly and are
-\* discarded.
+\* records were already double written; d* came from DeleteOnly or WriteOnly
+\* and are discarded. PreFixWriteOnlyBackfill reproduces the old b* behavior.
 MergePair(p) ==
     /\ stage = 5
     /\ ~ddlRejected
