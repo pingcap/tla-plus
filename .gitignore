@@ -9,3 +9,5 @@ states/
 **/*.toolbox/*.log
 **/*.toolbox/*.pdf
 **/*.toolbox/*.tex
+*_TTrace_*.tla
+*_TTrace_*.bin
