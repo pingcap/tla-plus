@@ -1,0 +1,435 @@
+--------------------------- MODULE FastAddIndex ---------------------------
+EXTENDS Integers, FiniteSets, TLC
+
+\* A bounded, single-index abstraction of TiDB fast add-index.
+\* PreFixWriteOnlyBackfill=TRUE models the bug fixed by pingcap/tidb#74297.
+\* Each row has either one indexed value or no row. A pair is <<row, value>>.
+CONSTANTS Nodes, Sessions, Rows, Values, NoValue, EnableMDL,
+          UniqueIndex, SkipUniqueCheck, TxnMode, CommitMode,
+          SkipReadyBarrier, SkipSchemaCheck, SkipAsyncWindow,
+          PreFixWriteOnlyBackfill
+ASSUME /\ Nodes # {} /\ Sessions # {} /\ Rows # {} /\ Values # {}
+       /\ NoValue \notin Values
+       /\ EnableMDL \in BOOLEAN
+       /\ UniqueIndex \in BOOLEAN
+       /\ SkipUniqueCheck \in BOOLEAN
+       /\ TxnMode \in {"optimistic", "pessimistic"}
+       /\ CommitMode \in {"legacy", "2PC", "1PC", "async"}
+       /\ SkipReadyBarrier \in BOOLEAN
+       /\ SkipSchemaCheck \in BOOLEAN
+       /\ SkipAsyncWindow \in BOOLEAN
+       /\ PreFixWriteOnlyBackfill \in BOOLEAN
+
+Pairs == Rows \X Values
+Clients == Nodes \X Sessions
+NodeClients(n) == {<<n, s>> : s \in Sessions}
+NoTxn == -1
+\* A third element keeps this sentinel outside Nodes \X Sessions.
+NoClient == <<NoTxn, NoTxn, NoTxn>>
+Stages == 0..7
+\* 0 None, 1 DeleteOnly, 2 WriteOnly, 3 WriteReorganization/Running,
+\* 4 ReadyToMerge, 5 Merging, 6 Inapplicable, 7 Public.
+
+VARIABLES stage, loaded, acknowledged, txnVersion, txnRow, txnValid,
+          txnPrepared, txnNewValue, rowLock, valueLock,
+          rows, snapshot,
+          snapshotTaken, ingestPending, normalIndex, tempIndex, mergeSeen,
+          ddlRejected
+vars == <<stage, loaded, acknowledged, txnVersion, txnRow, txnValid,
+          txnPrepared, txnNewValue, rowLock, valueLock,
+          rows, snapshot,
+          snapshotTaken, ingestPending, normalIndex, tempIndex, mergeSeen,
+          ddlRejected>>
+nonRejectVars ==
+    <<stage, loaded, acknowledged, txnVersion, txnRow, txnValid,
+      txnPrepared, txnNewValue, rowLock, valueLock, rows, snapshot,
+      snapshotTaken, ingestPending, normalIndex, tempIndex, mergeSeen>>
+
+PairFor(r, v) == IF v = NoValue THEN {} ELSE {<<r, v>>}
+\* A non-NULL unique key has one value and stores its owning row handle.
+IndexPut(i, r, v) ==
+    IF v = NoValue THEN i
+    ELSE IF UniqueIndex THEN (i \ {<<q, v>> : q \in Rows}) \cup {<<r, v>>}
+    ELSE i \cup {<<r, v>>}
+IndexDelete(i, r, v) == i \ PairFor(r, v)
+TempWrite(t, r, v, mark) ==
+    IF v = NoValue THEN t ELSE [t EXCEPT ![<<r, v>>] = mark]
+WriteOnlyDeleteMark == IF PreFixWriteOnlyBackfill THEN "bDelete" ELSE "dDelete"
+WriteOnlyAddMark == IF PreFixWriteOnlyBackfill THEN "bAdd" ELSE "dAdd"
+ExpectedIndex == UNION {PairFor(r, rows[r]) : r \in Rows}
+AllAcknowledged == \A n \in Nodes : acknowledged[n] = stage
+TempLive(r, v) == tempIndex[<<r, v>>] \in {"dAdd", "bAdd", "mAdd"}
+\* An old Merging schema consults the temp delete marker; Inapplicable and
+\* Public schemas use only the normal key. This admits a stale-marker race.
+NormalLive(ver, r, v) ==
+    <<r, v>> \in normalIndex /\
+    (ver >= 6 \/ tempIndex[<<r, v>>] \notin {"bDelete", "mDelete"})
+VisibleOtherOwner(ver, r, v) ==
+    \E q \in Rows \ {r} :
+        NormalLive(ver, q, v) \/
+        (ver \in {2, 3, 4, 5} /\ TempLive(q, v))
+UniqueCandidate(c, r, v) ==
+    IF ~UniqueIndex \/ SkipUniqueCheck \/ v = NoValue \/
+       txnVersion[c] < 2 THEN TRUE
+    ELSE /\ ~VisibleOtherOwner(txnVersion[c], r, v)
+         /\ (valueLock[v] = NoClient \/ valueLock[v] = c)
+IngestConflict(r) ==
+    snapshot[r] # NoValue /\
+    \E q \in Rows \ {r} : <<q, snapshot[r]>> \in normalIndex
+PendingDelete(r, v) ==
+    tempIndex[<<r, v>>] = "bDelete" /\ <<r, v>> \notin mergeSeen
+MergeAddReady(p) ==
+    \A q \in Rows \ {p[1]} : ~PendingDelete(q, p[2])
+MergeConflict(p) ==
+    tempIndex[p] = "bAdd" /\ MergeAddReady(p) /\
+    \E q \in Rows \ {p[1]} : <<q, p[2]>> \in normalIndex
+ReleaseValue(c) ==
+    IF UniqueIndex /\ txnPrepared[c] /\ txnNewValue[c] # NoValue
+    THEN IF valueLock[txnNewValue[c]] = c
+         THEN [valueLock EXCEPT ![txnNewValue[c]] = NoClient]
+         ELSE valueLock
+    ELSE valueLock
+SchemaCheckPass(c) ==
+    EnableMDL \/ SkipSchemaCheck \/ txnVersion[c] = loaded[c[1]]
+OldPreparedDrained(ver) ==
+    CommitMode = "2PC" \/
+    \A c \in Clients : ~txnPrepared[c] \/ txnVersion[c] >= ver
+
+Init ==
+    /\ stage = 0
+    /\ loaded = [n \in Nodes |-> 0]
+    /\ acknowledged = [n \in Nodes |-> 0]
+    /\ txnVersion = [c \in Clients |-> NoTxn]
+    /\ txnRow = [c \in Clients |-> NoTxn]
+    /\ txnValid = [c \in Clients |-> TRUE]
+    /\ txnPrepared = [c \in Clients |-> FALSE]
+    /\ txnNewValue = [c \in Clients |-> NoValue]
+    /\ rowLock = [r \in Rows |-> NoClient]
+    /\ valueLock = [v \in Values |-> NoClient]
+    /\ rows = [r \in Rows |-> NoValue]
+    /\ snapshot = [r \in Rows |-> NoValue]
+    /\ snapshotTaken = FALSE
+    /\ ingestPending = {}
+    /\ normalIndex = {}
+    /\ tempIndex = [p \in Pairs |-> "absent"]
+    /\ mergeSeen = {}
+    /\ ddlRejected = FALSE
+
+Publish(nextStage) ==
+    /\ AllAcknowledged
+    /\ ~ddlRejected
+    /\ stage' = nextStage
+    /\ UNCHANGED <<loaded, acknowledged, txnVersion, txnRow, txnValid,
+                   txnPrepared, txnNewValue, rowLock, valueLock,
+                   rows, snapshot,
+                   snapshotTaken, ingestPending, normalIndex, tempIndex,
+                   mergeSeen, ddlRejected>>
+
+SyncNode(n) ==
+    /\ loaded[n] < stage
+    /\ loaded' = [loaded EXCEPT ![n] = stage]
+    /\ UNCHANGED <<stage, acknowledged, txnVersion, txnRow, txnValid,
+                   txnPrepared, txnNewValue, rowLock, valueLock,
+                   rows, snapshot,
+                   snapshotTaken, ingestPending, normalIndex, tempIndex,
+                   mergeSeen, ddlRejected>>
+
+\* MDL waits for old table users. Without MDL, a node reports its loaded
+\* schema version without waiting for old transactions to finish.
+AckNode(n) ==
+    /\ acknowledged[n] < loaded[n]
+    /\ (~EnableMDL \/ \A c \in NodeClients(n) :
+           txnVersion[c] = NoTxn \/ txnVersion[c] >= loaded[n])
+    /\ acknowledged' = [acknowledged EXCEPT ![n] = loaded[n]]
+    /\ UNCHANGED <<stage, loaded, txnVersion, txnRow, txnValid,
+                   txnPrepared, txnNewValue, rowLock, valueLock,
+                   rows, snapshot,
+                   snapshotTaken, ingestPending, normalIndex, tempIndex,
+                   mergeSeen, ddlRejected>>
+
+\* BeginTxn represents the first modeled DML access. A unique write chooses
+\* its target value here so an intervening same-key commit can conflict.
+BeginTxn(c, r, v) ==
+    /\ txnVersion[c] = NoTxn
+    /\ v \in Values \cup {NoValue}
+    /\ (UniqueIndex \/ v = NoValue)
+    /\ (TxnMode = "optimistic" \/ rowLock[r] = NoClient)
+    /\ txnVersion' = [txnVersion EXCEPT ![c] = loaded[c[1]]]
+    /\ txnRow' = [txnRow EXCEPT ![c] = r]
+    /\ txnValid' = [txnValid EXCEPT ![c] = TRUE]
+    /\ txnPrepared' = txnPrepared
+    /\ txnNewValue' = IF UniqueIndex
+                       THEN [txnNewValue EXCEPT ![c] = v]
+                       ELSE txnNewValue
+    /\ rowLock' = IF TxnMode = "pessimistic"
+                   THEN [rowLock EXCEPT ![r] = c] ELSE rowLock
+    /\ UNCHANGED <<stage, loaded, acknowledged, rows, snapshot,
+                   snapshotTaken, ingestPending, normalIndex, tempIndex,
+                   mergeSeen, valueLock, ddlRejected>>
+
+AbortTxn(c) ==
+    /\ txnVersion[c] # NoTxn
+    /\ txnVersion' = [txnVersion EXCEPT ![c] = NoTxn]
+    /\ txnRow' = [txnRow EXCEPT ![c] = NoTxn]
+    /\ txnValid' = txnValid
+    /\ txnPrepared' = [txnPrepared EXCEPT ![c] = FALSE]
+    /\ txnNewValue' = [txnNewValue EXCEPT ![c] = NoValue]
+    /\ rowLock' = IF TxnMode = "pessimistic"
+                   THEN [rowLock EXCEPT ![txnRow[c]] = NoClient]
+                   ELSE rowLock
+    /\ valueLock' = ReleaseValue(c)
+    /\ UNCHANGED <<stage, loaded, acknowledged, rows, snapshot,
+                   snapshotTaken, ingestPending, normalIndex, tempIndex,
+                   mergeSeen, ddlRejected>>
+
+ApplyCommit(c, r, v) ==
+    LET old == rows[r]
+        ver == txnVersion[c]
+        updated == IndexPut(IndexDelete(normalIndex, r, old), r, v)
+    IN
+    /\ ver # NoTxn
+    /\ txnRow[c] = r
+    /\ txnValid[c]
+    /\ v \in Values \cup {NoValue}
+    /\ v # old
+    /\ rows' = [rows EXCEPT ![r] = v]
+    /\ txnVersion' = [txnVersion EXCEPT ![c] = NoTxn]
+    /\ txnRow' = [txnRow EXCEPT ![c] = NoTxn]
+    /\ txnValid' = [d \in Clients |->
+           IF d # c /\ txnVersion[d] # NoTxn /\
+              (txnRow[d] = r \/
+               (UniqueIndex /\ txnNewValue[d] # NoValue /\
+                txnNewValue[d] \in {old, v}))
+           THEN FALSE ELSE txnValid[d]]
+    /\ txnPrepared' = [txnPrepared EXCEPT ![c] = FALSE]
+    /\ txnNewValue' = [txnNewValue EXCEPT ![c] = NoValue]
+    /\ rowLock' = IF TxnMode = "pessimistic"
+                   THEN [rowLock EXCEPT ![r] = NoClient] ELSE rowLock
+    /\ valueLock' = ReleaseValue(c)
+    /\ IF ver = 1 THEN
+           /\ normalIndex' = normalIndex
+           /\ tempIndex' = TempWrite(tempIndex, r, old, "dDelete")
+       ELSE IF ver = 2 THEN
+           /\ normalIndex' = normalIndex
+           /\ tempIndex' = TempWrite(
+                  TempWrite(tempIndex, r, old, WriteOnlyDeleteMark),
+                  r, v, WriteOnlyAddMark)
+       ELSE IF ver = 3 THEN
+           /\ normalIndex' = normalIndex
+           /\ tempIndex' = TempWrite(
+                  TempWrite(tempIndex, r, old, "bDelete"), r, v, "bAdd")
+       ELSE IF ver \in {4, 5} THEN
+           /\ normalIndex' = updated
+           /\ tempIndex' = TempWrite(
+                  TempWrite(tempIndex, r, old, "mDelete"), r, v, "mAdd")
+       ELSE IF ver \in {6, 7} THEN
+           /\ normalIndex' = updated
+           /\ tempIndex' = tempIndex
+       ELSE
+           /\ normalIndex' = normalIndex
+           /\ tempIndex' = tempIndex
+    /\ UNCHANGED <<stage, loaded, acknowledged, snapshot, snapshotTaken,
+                   ingestPending, mergeSeen, ddlRejected>>
+
+\* The no-MDL schema checker rejects a table write once this node has loaded
+\* a newer schema. An in-flight 1PC or async commit already passed that check.
+CommitTxn(c, r, v) ==
+    /\ CommitMode \in {"legacy", "1PC"}
+    /\ ~txnPrepared[c]
+    /\ (~UniqueIndex \/ v = txnNewValue[c])
+    /\ SchemaCheckPass(c)
+    /\ UniqueCandidate(c, r, v)
+    /\ ApplyCommit(c, r, v)
+
+\* For 1PC this represents a request in flight, not a second TiKV phase.
+PrewriteTxn(c, r, v) ==
+    /\ (CommitMode \in {"2PC", "1PC", "async"} \/
+         (CommitMode = "legacy" /\ ~EnableMDL))
+    /\ txnVersion[c] # NoTxn
+    /\ ~txnPrepared[c]
+    /\ txnRow[c] = r
+    /\ (~UniqueIndex \/ v = txnNewValue[c])
+    /\ txnValid[c]
+    /\ SchemaCheckPass(c)
+    /\ UniqueCandidate(c, r, v)
+    /\ v \in Values \cup {NoValue}
+    /\ v # rows[r]
+    /\ txnPrepared' = [txnPrepared EXCEPT ![c] = TRUE]
+    /\ txnNewValue' = [txnNewValue EXCEPT ![c] = v]
+    /\ valueLock' = IF UniqueIndex /\ v # NoValue /\
+                         txnVersion[c] >= 2
+                     THEN [valueLock EXCEPT ![v] = c] ELSE valueLock
+    /\ UNCHANGED <<stage, loaded, acknowledged, txnVersion, txnRow,
+                   txnValid, rowLock, rows, snapshot, snapshotTaken, ingestPending,
+                   normalIndex, tempIndex, mergeSeen, ddlRejected>>
+
+FinishTxn(c) ==
+    /\ txnPrepared[c]
+    /\ (CommitMode # "2PC" \/ SchemaCheckPass(c))
+    /\ (CommitMode # "2PC" \/
+         UniqueCandidate(c, txnRow[c], txnNewValue[c]))
+    /\ ApplyCommit(c, txnRow[c], txnNewValue[c])
+
+TakeSnapshot ==
+    /\ stage = 3
+    /\ ~ddlRejected
+    /\ AllAcknowledged
+    /\ ~snapshotTaken
+    /\ (EnableMDL \/ SkipAsyncWindow \/ OldPreparedDrained(3))
+    /\ snapshot' = rows
+    /\ snapshotTaken' = TRUE
+    /\ ingestPending' = Rows
+    /\ UNCHANGED <<stage, loaded, acknowledged, txnVersion, txnRow,
+                   txnValid, txnPrepared, txnNewValue, rowLock, valueLock, rows,
+                   normalIndex, tempIndex, mergeSeen, ddlRejected>>
+
+IngestRow(r) ==
+    /\ stage = 3
+    /\ ~ddlRejected
+    /\ r \in ingestPending
+    /\ (~UniqueIndex \/ SkipUniqueCheck \/ ~IngestConflict(r))
+    /\ normalIndex' = IndexPut(normalIndex, r, snapshot[r])
+    /\ ingestPending' = ingestPending \ {r}
+    /\ UNCHANGED <<stage, loaded, acknowledged, txnVersion, txnRow,
+                   txnValid, txnPrepared, txnNewValue, rowLock, valueLock, rows,
+                   snapshot, snapshotTaken, tempIndex, mergeSeen, ddlRejected>>
+
+RejectIngest(r) ==
+    /\ stage = 3
+    /\ ~ddlRejected
+    /\ r \in ingestPending
+    /\ UniqueIndex /\ ~SkipUniqueCheck /\ IngestConflict(r)
+    /\ ddlRejected' = TRUE
+    /\ UNCHANGED nonRejectVars
+
+PublishReady ==
+    /\ stage = 3
+    /\ snapshotTaken
+    /\ ingestPending = {}
+    /\ Publish(4)
+
+PublishMerging ==
+    /\ stage = 4
+    /\ ~ddlRejected
+    /\ (SkipReadyBarrier \/ AllAcknowledged)
+    /\ stage' = 5
+    /\ UNCHANGED <<loaded, acknowledged, txnVersion, txnRow, txnValid,
+                   txnPrepared, txnNewValue, rowLock, valueLock,
+                   rows, snapshot,
+                   snapshotTaken, ingestPending, normalIndex, tempIndex,
+                   mergeSeen, ddlRejected>>
+
+\* The worker makes one pass over temporary index keys. This model keeps the
+\* latest record per row/value and permits any order between distinct pairs.
+\* Replaying a b* record and removing it is one atomic KV transaction. m*
+\* records were already double written; d* came from DeleteOnly or WriteOnly
+\* and are discarded. PreFixWriteOnlyBackfill reproduces the old b* behavior.
+MergePair(p) ==
+    /\ stage = 5
+    /\ ~ddlRejected
+    /\ p \in Pairs \ mergeSeen
+    /\ (~UniqueIndex \/ tempIndex[p] # "bAdd" \/ MergeAddReady(p))
+    /\ (~UniqueIndex \/ SkipUniqueCheck \/ ~MergeConflict(p))
+    /\ (EnableMDL \/ SkipAsyncWindow \/ OldPreparedDrained(4))
+    /\ mergeSeen' = mergeSeen \cup {p}
+    /\ IF tempIndex[p] = "bAdd" THEN
+           /\ normalIndex' = IndexPut(normalIndex, p[1], p[2])
+           /\ tempIndex' = [tempIndex EXCEPT ![p] = "absent"]
+       ELSE IF tempIndex[p] = "bDelete" THEN
+           /\ normalIndex' = IndexDelete(normalIndex, p[1], p[2])
+           /\ tempIndex' = [tempIndex EXCEPT ![p] = "absent"]
+       ELSE
+           /\ normalIndex' = normalIndex
+           /\ tempIndex' = tempIndex
+    /\ UNCHANGED <<stage, loaded, acknowledged, txnVersion, txnRow,
+                   txnValid, txnPrepared, txnNewValue, rowLock, valueLock, rows,
+                   snapshot, snapshotTaken, ingestPending, ddlRejected>>
+
+RejectMerge(p) ==
+    /\ stage = 5
+    /\ ~ddlRejected
+    /\ p \in Pairs \ mergeSeen
+    /\ UniqueIndex /\ ~SkipUniqueCheck /\ MergeConflict(p)
+    /\ ddlRejected' = TRUE
+    /\ UNCHANGED nonRejectVars
+
+PublishInapplicable ==
+    /\ stage = 5
+    /\ mergeSeen = Pairs
+    /\ Publish(6)
+
+PublishPublic ==
+    /\ stage = 6
+    /\ Publish(7)
+
+Next ==
+    \/ \E n \in Nodes : SyncNode(n) \/ AckNode(n)
+    \/ \E c \in Clients : AbortTxn(c)
+    \/ \E c \in Clients, r \in Rows, v \in Values \cup {NoValue} :
+           BeginTxn(c, r, v)
+    \/ \E c \in Clients, r \in Rows, v \in Values \cup {NoValue} :
+           CommitTxn(c, r, v)
+    \/ \E c \in Clients, r \in Rows, v \in Values \cup {NoValue} :
+           PrewriteTxn(c, r, v)
+    \/ \E c \in Clients : FinishTxn(c)
+    \/ (stage \in {0, 1, 2} /\ Publish(stage + 1))
+    \/ TakeSnapshot
+    \/ \E r \in Rows : IngestRow(r)
+    \/ \E r \in Rows : RejectIngest(r)
+    \/ PublishReady \/ PublishMerging
+    \/ \E p \in Pairs : MergePair(p)
+    \/ \E p \in Pairs : RejectMerge(p)
+    \/ PublishInapplicable \/ PublishPublic
+
+Spec == Init /\ [][Next]_vars
+
+TypeOK ==
+    /\ stage \in Stages
+    /\ loaded \in [Nodes -> Stages]
+    /\ acknowledged \in [Nodes -> Stages]
+    /\ txnVersion \in [Clients -> Stages \cup {NoTxn}]
+    /\ txnRow \in [Clients -> Rows \cup {NoTxn}]
+    /\ txnValid \in [Clients -> BOOLEAN]
+    /\ txnPrepared \in [Clients -> BOOLEAN]
+    /\ txnNewValue \in [Clients -> Values \cup {NoValue}]
+    /\ rowLock \in [Rows -> Clients \cup {NoClient}]
+    /\ valueLock \in [Values -> Clients \cup {NoClient}]
+    /\ rows \in [Rows -> Values \cup {NoValue}]
+    /\ snapshot \in [Rows -> Values \cup {NoValue}]
+    /\ snapshotTaken \in BOOLEAN
+    /\ ingestPending \subseteq Rows
+    /\ normalIndex \subseteq Pairs
+    /\ tempIndex \in [Pairs -> {"absent", "dAdd", "dDelete", "bAdd",
+                               "bDelete", "mAdd", "mDelete"}]
+    /\ mergeSeen \subseteq Pairs
+    /\ ddlRejected \in BOOLEAN
+
+TwoVersionWindow ==
+    \A n \in Nodes :
+       /\ acknowledged[n] <= loaded[n]
+       /\ loaded[n] <= stage
+       /\ stage - acknowledged[n] <= 1
+
+FinishedIndexCorrect == stage < 6 \/ normalIndex = ExpectedIndex
+IngestBeforeMerge == stage < 4 \/ (snapshotTaken /\ ingestPending = {})
+NoDuplicateRows ==
+    \A r1, r2 \in Rows :
+        r1 = r2 \/ rows[r1] = NoValue \/ rows[r1] # rows[r2]
+SuccessHasNoDuplicates == stage < 6 \/ NoDuplicateRows
+NoDDLRejection == ~ddlRejected
+NoMergeRejection == ~(ddlRejected /\ stage = 5)
+NormalIndexUnique ==
+    \A v \in Values : Cardinality({r \in Rows : <<r, v>> \in normalIndex}) <= 1
+PessimisticLockHeld ==
+    \A c \in Clients :
+        IF TxnMode = "pessimistic" /\ txnVersion[c] # NoTxn
+        THEN rowLock[txnRow[c]] = c ELSE TRUE
+UniqueReservationHeld ==
+    \A c \in Clients :
+        IF UniqueIndex /\ txnPrepared[c] /\ txnNewValue[c] # NoValue
+           /\ txnVersion[c] >= 2
+        THEN valueLock[txnNewValue[c]] = c ELSE TRUE
+\* Deliberately false in the witness configuration once every session is active.
+SomeClientIdle == \E c \in Clients : txnVersion[c] = NoTxn
+
+=============================================================================
