@@ -109,9 +109,10 @@ OldDML ==
     /\ UNCHANGED <<phase, rows, normalOwner, tempKind, tempHandle,
                    oldSchema, oldTxn>>
 
-\* Statement success does not publish a row. Commit is a separate step.
+\* A statement does not publish a row. An explicit transaction may commit
+\* after a duplicate-key error, but that statement has no pending write.
 CommitOld ==
-    /\ oldTxn = "open" /\ stmtResult = "success"
+    /\ oldTxn = "open" /\ stmtResult # "none"
     /\ rows' = CASE pendingOp = "updateOne" -> [rows EXCEPT ![1] = 3]
                 [] pendingOp = "replaceOne" -> [rows EXCEPT ![1] = None, ![3] = 1]
                 [] pendingOp = "insertThree" -> [rows EXCEPT ![3] = 1]
@@ -157,15 +158,20 @@ TypeOK ==
 UniqueCommittedRows ==
     \A h, k \in Handles : h # k => rows[h] = None \/ rows[k] = None \/ rows[h] # rows[k]
 
-\* For a successful statement, durable state changes only at CommitOld.
+\* A statement result does not make its writes durable before CommitOld.
 StatementNotDurable ==
-    (oldTxn = "open" /\ stmtResult = "success") => rows = ReinsertedRows
+    (oldTxn = "open" /\ stmtResult # "none") => rows = ReinsertedRows
 RollbackRestoresRows == oldTxn = "rolledBack" => rows = ReinsertedRows
-FailedStatementCannotCommit == oldTxn = "committed" => stmtResult = "success"
+FailedStatementCommitPreservesState ==
+    (oldTxn = "committed" /\ stmtResult = "duplicate") =>
+      rows = ReinsertedRows /\ normalOwner = BaseRows
+\* This witness must be violated when an explicit transaction commits after
+\* its duplicate-key statement was rolled back.
+NoFailedStatementCommit == oldTxn # "committed" \/ stmtResult # "duplicate"
 
 ExpectedCommittedRows ==
     oldTxn = "committed" =>
-      CASE DMLMode = "plain" -> FALSE
+      CASE DMLMode = "plain" -> rows = BaseRows
         [] DMLMode = "ignore" -> rows = BaseRows
         [] DMLMode = "ondup" -> rows = [BaseRows EXCEPT ![1] = 3]
         [] DMLMode = "replace" -> rows = [BaseRows EXCEPT ![1] = None, ![3] = 1]

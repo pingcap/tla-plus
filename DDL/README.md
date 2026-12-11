@@ -81,18 +81,22 @@ session reinserts the deleted row under Inapplicable. The old transaction then
 executes a statement and commits or rolls back separately. The fixed lookup
 must leave rows `<<1, 2, 0>>` for IGNORE, `<<3, 2, 0>>` for ON DUPLICATE KEY
 UPDATE, and `<<0, 2, 1>>` for REPLACE, where zero means no row. Plain INSERT
-reports a duplicate and cannot commit.
+reports a duplicate; its explicit transaction can still commit without changing
+the rows or index.
 
 ```sh
 for mode in Plain Ignore OnDuplicate Replace HistoricalWitness HistoricalIgnore HistoricalOnDuplicate HistoricalReplace; do
   java -cp /path/to/tla2tools.jar tlc2.TLC -workers 1 -deadlock -config "FastAddIndexDML${mode}.cfg" FastAddIndexDML.tla
 done
+java -cp /path/to/tla2tools.jar tlc2.TLC -workers 1 -deadlock -config FastAddIndexDMLFailedCommitWitness.cfg FastAddIndexDML.tla
 ```
 
 The four fixed configs and `HistoricalIgnore` expect no violation. The other
 historical configs must violate committed uniqueness or their expected final
 rows after `OldDML` and `CommitOld`. IGNORE checks raw temporary-key existence
 and warns, so changing duplicate-handle lookup does not change its outcome.
+`FailedCommitWitness` must violate `NoFailedStatementCommit` after a duplicate
+plain INSERT followed by a COMMIT that preserves the rows and index.
 ON DUPLICATE KEY UPDATE and REPLACE use the changed handle lookup. This model
 does not cover arbitrary SQL values, additional unique indexes, or general
 TiKV commit conflicts.
