@@ -5,11 +5,14 @@ EXTENDS Integers, FiniteSets, TLC
 \* PreFixWriteOnlyBackfill=TRUE models the bug fixed by pingcap/tidb#74297.
 \* PreFixDuplicateLookup=TRUE models the same-handle tombstone lookup before
 \* pingcap/tidb#74429.
+\* PreFixSkippedTempCleanup=TRUE retains skipped temporary history before
+\* the merge-worker cleanup fix in pingcap/tidb#74429.
 \* Each row has either one indexed value or no row. A pair is <<row, value>>.
 CONSTANTS Nodes, Sessions, Rows, Values, NoValue, EnableMDL,
           UniqueIndex, SkipUniqueCheck, TxnMode, CommitMode,
           SkipReadyBarrier, SkipSchemaCheck, SkipAsyncWindow,
           PreFixWriteOnlyBackfill, PreFixDuplicateLookup,
+          PreFixSkippedTempCleanup,
           AllowReadOnlyTxnStart
 ASSUME /\ Nodes # {} /\ Sessions # {} /\ Rows # {} /\ Values # {}
        /\ NoValue \notin Values
@@ -23,6 +26,7 @@ ASSUME /\ Nodes # {} /\ Sessions # {} /\ Rows # {} /\ Values # {}
        /\ SkipAsyncWindow \in BOOLEAN
        /\ PreFixWriteOnlyBackfill \in BOOLEAN
        /\ PreFixDuplicateLookup \in BOOLEAN
+       /\ PreFixSkippedTempCleanup \in BOOLEAN
        /\ AllowReadOnlyTxnStart \in BOOLEAN
 
 Pairs == Rows \X Values
@@ -109,6 +113,10 @@ SkipBackfillDelete(p) ==
     UniqueIndex /\
     \E q \in Rows \ {p[1]} :
         <<q, p[2]>> \in normalIndex /\ rows[q] # NoValue
+RetiresTempKey(p) ==
+    tempIndex[p] = "bAdd" \/
+    (tempIndex[p] = "bDelete" /\
+     ~(PreFixSkippedTempCleanup /\ SkipBackfillDelete(p)))
 ReleaseValue(c) ==
     IF UniqueIndex /\ txnPrepared[c] /\ txnNewValue[c] # NoValue
     THEN IF valueLock[txnNewValue[c]] = c
@@ -384,8 +392,9 @@ PublishMerging ==
 \* The worker makes one pass over temporary index keys. This model keeps the
 \* latest record per row/value and permits any order between distinct pairs.
 \* latestTemp tracks the current record of each unique value for readers.
-\* A bDelete is retained when the normal key belongs to another live row;
-\* otherwise replay and temporary-key deletion are one atomic KV transaction.
+\* The fixed worker retires a bDelete even when it skips replay because the
+\* normal key belongs to another live row. The historical toggle retains it.
+\* tempIndex keeps replay work; latestTemp is the stored key seen by readers.
 \* m* records were double written; d* came from DeleteOnly or WriteOnly and
 \* are discarded. PreFixWriteOnlyBackfill reproduces the old b* behavior.
 MergePair(p) ==
@@ -396,6 +405,9 @@ MergePair(p) ==
     /\ (~UniqueIndex \/ SkipUniqueCheck \/ ~MergeConflict(p))
     /\ (EnableMDL \/ SkipAsyncWindow \/ OldPreparedDrained(4))
     /\ mergeSeen' = mergeSeen \cup {p}
+    /\ latestTemp' = IF UniqueIndex /\ RetiresTempKey(p)
+                     THEN [latestTemp EXCEPT ![p[2]] = NoClient]
+                     ELSE latestTemp
     /\ IF tempIndex[p] = "bAdd" THEN
            /\ normalIndex' = IndexPut(normalIndex, p[1], p[2])
            /\ tempIndex' = [tempIndex EXCEPT ![p] = "absent"]
@@ -403,15 +415,15 @@ MergePair(p) ==
            /\ normalIndex' = IF SkipBackfillDelete(p)
                               THEN normalIndex
                               ELSE IndexDeleteKey(normalIndex, p[1], p[2])
-           /\ tempIndex' = IF SkipBackfillDelete(p)
-                            THEN tempIndex
-                            ELSE [tempIndex EXCEPT ![p] = "absent"]
+           /\ tempIndex' = IF RetiresTempKey(p)
+                            THEN [tempIndex EXCEPT ![p] = "absent"]
+                            ELSE tempIndex
        ELSE
            /\ normalIndex' = normalIndex
            /\ tempIndex' = tempIndex
     /\ UNCHANGED <<stage, loaded, acknowledged, txnVersion, txnRow,
                    txnValid, txnPrepared, txnNewValue, rowLock, valueLock, rows,
-                   snapshot, snapshotTaken, ingestPending, latestTemp, ddlRejected>>
+                   snapshot, snapshotTaken, ingestPending, ddlRejected>>
 
 RejectMerge(p) ==
     /\ stage = 5
@@ -488,6 +500,18 @@ NoDuplicateRows ==
     \A r1, r2 \in Rows :
         r1 = r2 \/ rows[r1] = NoValue \/ rows[r1] # rows[r2]
 SuccessHasNoDuplicates == stage < 6 \/ NoDuplicateRows
+\* A unique temp key can contain history for multiple handles. Retiring one
+\* replayable record also removes the current record for that value from storage.
+OtherCurrentHistory(p) ==
+    \E q \in Pairs :
+        q # p /\ q[2] = p[2] /\ tempIndex[q] # "absent" /\
+        latestTemp[p[2]] = q
+BadUniqueTempKeyRetirement ==
+    \E p \in Pairs :
+        UniqueIndex /\ RetiresTempKey(p) /\
+        OtherCurrentHistory(p) /\ MergePair(p) /\
+        latestTemp'[p[2]] # NoClient
+WholeUniqueTempKeyRetired == [][~BadUniqueTempKeyRetirement]_vars
 \* A Merging transaction can still read after Inapplicable is published.
 \* A retained pre-reorg delete must not hide a later live normal key from it.
 MergingReaderSeesReinsert ==

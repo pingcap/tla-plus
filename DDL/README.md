@@ -23,9 +23,9 @@ java -cp /path/to/tla2tools.jar tlc2.TLC -workers 1 -config FastAddIndexRetained
 | `FastAddIndexSentinel.cfg` | 2 nodes, 1 session, including a negative node and session value | No invariant or assumption violation. The companion module checks that `NoClient` is outside `Clients`. |
 | `FastAddIndexConcurrent.cfg` | 2 nodes, 2 sessions per node, 1 row, 1 value | No invariant violation with current TiDB WriteOnly `d*` records. |
 | `FastAddIndexConcurrentWitness.cfg` | Same bound, with pre-fix WriteOnly `b*` records | `FinishedIndexCorrect` is violated, reproducing the bug fixed by [pingcap/tidb#74297](https://github.com/pingcap/tidb/pull/74297). |
-| `FastAddIndexMergeDuplicate.cfg` | 1 node, 2 sessions, 2 rows, 1 value; a read transaction can retain Merging schema | No violation of the `dDelete` lookup invariants with the reader-aware fix in [pingcap/tidb#74429](https://github.com/pingcap/tidb/pull/74429). This config does not assert final index correctness or row uniqueness because of the surviving `bDelete` case below. |
+| `FastAddIndexMergeDuplicate.cfg` | 1 node, 2 sessions, 2 rows, 1 value; a read transaction can retain Merging schema | No invariant or action-property violation with the reader-aware lookup and skipped-history cleanup in [pingcap/tidb#74429](https://github.com/pingcap/tidb/pull/74429), including final index correctness, row uniqueness, and whole-key retirement. |
 | `FastAddIndexMergeDuplicateWitness.cfg` | Same bound, with the pre-fix same-handle tombstone lookup | `ReinsertedDDeleteNoDuplicates` is violated: the old Merging transaction inserts a second row with the same value after a new session reinserts the deleted row. |
-| `FastAddIndexRetainedDeleteWitness.cfg` | Same bound, with the fixed lookup and a skipped Running `bDelete` | `FinishedIndexCorrect` is violated: merge leaves a `bDelete` that later hides a live normal key from an old Merging reader. |
+| `FastAddIndexRetainedDeleteWitness.cfg` | Same bound, with the fixed lookup and pre-fix skipped-history cleanup | `FinishedIndexCorrect` is violated: merge leaves a `bDelete` that later hides a live normal key from an old Merging reader. |
 
 `FastAddIndexConcurrentWitness.cfg` enables `PreFixWriteOnlyBackfill` to model
 the behavior reported in [pingcap/tidb#74282](https://github.com/pingcap/tidb/issues/74282):
@@ -49,7 +49,8 @@ cross-version window. The historical witness checks the independent row-level
 `ReinsertedDDeleteNoDuplicates` invariant and must reach `ChooseTxnWrite` and
 `CommitTxn` for the old reader; a configuration or parser error is not evidence.
 
-The retained-delete witness covers the separate known limitation in
+The retained-delete witness sets `PreFixSkippedTempCleanup = TRUE` to reproduce
+the merge behavior before the cleanup fix in
 [pingcap/tidb#74429](https://github.com/pingcap/tidb/pull/74429). Its TLC trace
 starts with two rows sharing a value before the unique index exists. Running
 deletes one row, leaving a `bDelete`; the backfill snapshot and ingest contain
@@ -58,12 +59,17 @@ the delete replay and temporary-key deletion. After Inapplicable deletes that
 row and reinserts the old handle, an earlier Merging reader misses the live
 normal key under the retained `bDelete` and inserts a duplicate. Match the
 `FinishedIndexCorrect` violation when checking this witness.
+`FastAddIndexMergeDuplicate.cfg` sets the toggle to `FALSE`: merge still
+preserves the other row's normal key, but retires the processed temporary
+history before moving on.
 
-`FastAddIndex.tla` abstracts each temporary row/value to its latest marker and
-tracks the newest marker per unique value for duplicate lookup. A newer marker
-for another handle supersedes an older `bDelete` during lookup. The merge model
-still processes row/value pairs independently rather than encoding TiDB's full
-temporary-key record list.
+`FastAddIndex.tla` keeps one replay record per row/value and tracks the current
+temporary key per unique value in `latestTemp`. A newer marker for another
+handle supersedes an older `bDelete` during lookup. Processing a replayable
+`b` record retires the whole temporary key for readers, including `d` or `m`
+history for other handles. `WholeUniqueTempKeyRetired` checks that step. The
+per-row/value records remain available for merge replay; the model does not
+encode TiDB's full temporary-key record list or its atomic replay order.
 
 The companion models below cover the rollback and SQL statement paths from the
 same PR with smaller, focused bounds; they are not a combined state space.
