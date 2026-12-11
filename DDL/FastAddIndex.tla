@@ -3,11 +3,14 @@ EXTENDS Integers, FiniteSets, TLC
 
 \* A bounded, single-index abstraction of TiDB fast add-index.
 \* PreFixWriteOnlyBackfill=TRUE models the bug fixed by pingcap/tidb#74297.
+\* PreFixDuplicateLookup=TRUE models the same-handle tombstone lookup before
+\* pingcap/tidb#74429.
 \* Each row has either one indexed value or no row. A pair is <<row, value>>.
 CONSTANTS Nodes, Sessions, Rows, Values, NoValue, EnableMDL,
           UniqueIndex, SkipUniqueCheck, TxnMode, CommitMode,
           SkipReadyBarrier, SkipSchemaCheck, SkipAsyncWindow,
-          PreFixWriteOnlyBackfill
+          PreFixWriteOnlyBackfill, PreFixDuplicateLookup,
+          AllowReadOnlyTxnStart
 ASSUME /\ Nodes # {} /\ Sessions # {} /\ Rows # {} /\ Values # {}
        /\ NoValue \notin Values
        /\ EnableMDL \in BOOLEAN
@@ -19,6 +22,8 @@ ASSUME /\ Nodes # {} /\ Sessions # {} /\ Rows # {} /\ Values # {}
        /\ SkipSchemaCheck \in BOOLEAN
        /\ SkipAsyncWindow \in BOOLEAN
        /\ PreFixWriteOnlyBackfill \in BOOLEAN
+       /\ PreFixDuplicateLookup \in BOOLEAN
+       /\ AllowReadOnlyTxnStart \in BOOLEAN
 
 Pairs == Rows \X Values
 Clients == Nodes \X Sessions
@@ -59,11 +64,18 @@ WriteOnlyAddMark == IF PreFixWriteOnlyBackfill THEN "bAdd" ELSE "dAdd"
 ExpectedIndex == UNION {PairFor(r, rows[r]) : r \in Rows}
 AllAcknowledged == \A n \in Nodes : acknowledged[n] = stage
 TempLive(r, v) == tempIndex[<<r, v>>] \in {"dAdd", "bAdd", "mAdd"}
-\* An old Merging schema consults the temp delete marker; Inapplicable and
-\* Public schemas use only the normal key. This admits a stale-marker race.
+\* Inapplicable/Public readers use only the normal key. Earlier readers consult
+\* the temp key. When its current delete has the same handle as the normal key,
+\* an mDelete cannot hide that key; a dDelete cannot hide it from a Merging
+\* reader. A bDelete, or a dDelete read before Merging, can hide a stale key.
+\* The pre-fix lookup incorrectly hid the normal key for every delete marker.
 NormalLive(ver, r, v) ==
     <<r, v>> \in normalIndex /\
-    (ver >= 6 \/ tempIndex[<<r, v>>] \notin {"bDelete", "mDelete"})
+    (ver >= 6 \/
+     tempIndex[<<r, v>>] \notin {"dDelete", "bDelete", "mDelete"} \/
+     (~PreFixDuplicateLookup /\
+      (tempIndex[<<r, v>>] = "mDelete" \/
+       (tempIndex[<<r, v>>] = "dDelete" /\ ver \in {4, 5}))))
 VisibleOtherOwner(ver, r, v) ==
     \E q \in Rows \ {r} :
         NormalLive(ver, q, v) \/
@@ -147,8 +159,8 @@ AckNode(n) ==
                    snapshotTaken, ingestPending, normalIndex, tempIndex,
                    mergeSeen, ddlRejected>>
 
-\* BeginTxn represents the first modeled DML access. A unique write chooses
-\* its target value here so an intervening same-key commit can conflict.
+\* BeginTxn represents a first DML access. A unique write chooses its target
+\* value here so an intervening same-key commit can conflict.
 BeginTxn(c, r, v) ==
     /\ txnVersion[c] = NoTxn
     /\ v \in Values \cup {NoValue}
@@ -167,6 +179,32 @@ BeginTxn(c, r, v) ==
                    snapshotTaken, ingestPending, normalIndex, tempIndex,
                    mergeSeen, valueLock, ddlRejected>>
 
+\* A read can pin an old schema before the transaction chooses a write. This
+\* permits a Merging reader to write after another session loads Inapplicable.
+BeginReadTxn(c) ==
+    /\ AllowReadOnlyTxnStart /\ UniqueIndex
+    /\ txnVersion[c] = NoTxn
+    /\ txnVersion' = [txnVersion EXCEPT ![c] = loaded[c[1]]]
+    /\ txnValid' = [txnValid EXCEPT ![c] = TRUE]
+    /\ UNCHANGED <<stage, loaded, acknowledged, txnRow,
+                   txnPrepared, txnNewValue, rowLock, valueLock, rows,
+                   snapshot, snapshotTaken, ingestPending, normalIndex,
+                   tempIndex, mergeSeen, ddlRejected>>
+
+ChooseTxnWrite(c, r, v) ==
+    /\ AllowReadOnlyTxnStart /\ UniqueIndex
+    /\ txnVersion[c] # NoTxn /\ txnRow[c] = NoTxn
+    /\ v \in Values \cup {NoValue}
+    /\ (TxnMode = "optimistic" \/ rowLock[r] = NoClient)
+    /\ txnRow' = [txnRow EXCEPT ![c] = r]
+    /\ txnNewValue' = [txnNewValue EXCEPT ![c] = v]
+    /\ rowLock' = IF TxnMode = "pessimistic"
+                   THEN [rowLock EXCEPT ![r] = c] ELSE rowLock
+    /\ UNCHANGED <<stage, loaded, acknowledged, txnVersion, txnValid,
+                   txnPrepared, valueLock, rows, snapshot, snapshotTaken,
+                   ingestPending, normalIndex, tempIndex, mergeSeen,
+                   ddlRejected>>
+
 AbortTxn(c) ==
     /\ txnVersion[c] # NoTxn
     /\ txnVersion' = [txnVersion EXCEPT ![c] = NoTxn]
@@ -174,7 +212,7 @@ AbortTxn(c) ==
     /\ txnValid' = txnValid
     /\ txnPrepared' = [txnPrepared EXCEPT ![c] = FALSE]
     /\ txnNewValue' = [txnNewValue EXCEPT ![c] = NoValue]
-    /\ rowLock' = IF TxnMode = "pessimistic"
+    /\ rowLock' = IF TxnMode = "pessimistic" /\ txnRow[c] # NoTxn
                    THEN [rowLock EXCEPT ![txnRow[c]] = NoClient]
                    ELSE rowLock
     /\ valueLock' = ReleaseValue(c)
@@ -367,6 +405,9 @@ Next ==
     \/ \E c \in Clients : AbortTxn(c)
     \/ \E c \in Clients, r \in Rows, v \in Values \cup {NoValue} :
            BeginTxn(c, r, v)
+    \/ \E c \in Clients : BeginReadTxn(c)
+    \/ \E c \in Clients, r \in Rows, v \in Values \cup {NoValue} :
+           ChooseTxnWrite(c, r, v)
     \/ \E c \in Clients, r \in Rows, v \in Values \cup {NoValue} :
            CommitTxn(c, r, v)
     \/ \E c \in Clients, r \in Rows, v \in Values \cup {NoValue} :
@@ -416,13 +457,32 @@ NoDuplicateRows ==
     \A r1, r2 \in Rows :
         r1 = r2 \/ rows[r1] = NoValue \/ rows[r1] # rows[r2]
 SuccessHasNoDuplicates == stage < 6 \/ NoDuplicateRows
+\* A Merging transaction can still read after Inapplicable is published.
+\* A retained pre-reorg delete must not hide a later live normal key from it.
+MergingReaderSeesReinsert ==
+    \A c \in Clients :
+        txnVersion[c] \notin {4, 5} \/ txnRow[c] # NoTxn \/
+        ~txnValid[c] \/ stage < 6 \/
+        \A r \in Rows, v \in Values :
+            rows[r] # v \/ snapshot[r] = v \/
+            tempIndex[<<r, v>>] # "dDelete" \/
+            <<r, v>> \notin normalIndex \/
+            NormalLive(txnVersion[c], r, v)
+\* A row reinserted after the snapshot must not coexist with another row using
+\* its unique value while the old pre-reorg delete remains in the temp index.
+ReinsertedDDeleteNoDuplicates ==
+    stage < 6 \/
+    \A r \in Rows, v \in Values :
+        snapshot[r] = v \/ rows[r] # v \/
+        tempIndex[<<r, v>>] # "dDelete" \/
+        \A q \in Rows \ {r} : rows[q] # v
 NoDDLRejection == ~ddlRejected
 NoMergeRejection == ~(ddlRejected /\ stage = 5)
 NormalIndexUnique ==
     \A v \in Values : Cardinality({r \in Rows : <<r, v>> \in normalIndex}) <= 1
 PessimisticLockHeld ==
     \A c \in Clients :
-        IF TxnMode = "pessimistic" /\ txnVersion[c] # NoTxn
+        IF TxnMode = "pessimistic" /\ txnRow[c] # NoTxn
         THEN rowLock[txnRow[c]] = c ELSE TRUE
 UniqueReservationHeld ==
     \A c \in Clients :
