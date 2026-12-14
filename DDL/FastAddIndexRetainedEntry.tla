@@ -18,6 +18,8 @@ ActiveMergingReader ==
 \* After merge, an old Merging transaction can perform a current read.
 \* The core abstracts that read as observing the current committed rows.
 \* These requirements use rows as the oracle, independently of either index.
+\* Current lookup resolves retained d/m inserts through the normal key here;
+\* PreFixRetainedTempInsertLookup restores the historical stale-handle lookup.
 RetainedEntryNoFalseDuplicate ==
     (stage >= 6 /\ ~ddlRejected /\ ActiveMergingReader) =>
       \A v \in Values :

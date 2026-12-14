@@ -21,13 +21,13 @@
       "name": "mixed-b-post-delete-stale-h2",
       "constants": {"HistoryCase": "B"},
       "checks": ["PostDeleteNoOwner"],
-      "expect": "PostDeleteNoOwner"
+      "coverage": "NoDeleteProbeReached"
     },
     {
       "name": "mixed-b-post-reuse-stale-h2",
       "constants": {"HistoryCase": "B"},
       "checks": ["PostReuseCorrectOwner"],
-      "expect": "PostReuseCorrectOwner"
+      "coverage": "NoReuseProbeReached"
     }
   ]
 }

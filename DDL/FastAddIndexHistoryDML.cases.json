@@ -3,7 +3,7 @@
   "constants": {
     "HistoryCase": "dOnlyInsert",
     "ReuseValue": true,
-    "FixedLookup": false
+    "FixedLookup": true
   },
   "invariants": [
     "TypeOK",
@@ -260,7 +260,7 @@
         "ReuseValue": false,
         "FixedLookup": true
       },
-      "expect": "DifferentHandleDeleteOwnerCorrect"
+      "coverage": "NoScenarioReached"
     },
     {
       "name": "history-different-handle-missing-row-original",

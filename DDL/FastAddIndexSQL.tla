@@ -5,6 +5,8 @@ EXTENDS FastAddIndexLookup
 \* Normal non-pipelined pessimistic RR with in-place constraint checks.
 \* Old read views are observations only. Writes follow an explicit refresh
 \* after the newer writer finishes; no further concurrent writes are allowed.
+\* FixedLookup=TRUE is PR #74429 at commit 84ff159a69;
+\* FALSE preserves historical lookup and IGNORE behavior as a control.
 CONSTANTS Marker, EntryKind, ReuseValue, FixedLookup, SQLMode, ReadMode,
           FinishMode, InjectBadRollback
 ASSUME /\ Marker \in {"d", "m"}
@@ -34,9 +36,11 @@ Lookup(view) == DuplicateOwner(view.normal[1], view.temp[1], view.rows,
 InsertCandidate(view) ==
     [view EXCEPT !.rows[3] = 1, !.payload[3] = 0, !.normal[1] = 3,
                  !.temp[1] = Append(@, Entry("insert", 3, "m"))]
-\* After IGNORE's separate check, DupKeyCheckSkip uses Encode(nil).
+\* Current DupKeyCheckSkip still skips constraints but retains temp history.
+\* The historical control models the earlier Encode(nil) behavior.
 InsertAfterIgnoreCheck(view) ==
-    [InsertCandidate(view) EXCEPT !.temp[1] = <<Entry("insert", 3, "m")>>]
+    IF FixedLookup THEN InsertCandidate(view)
+    ELSE [InsertCandidate(view) EXCEPT !.temp[1] = <<Entry("insert", 3, "m")>>]
 UpdatePayload(view, h) == [view EXCEPT !.payload[h] = @ + 1]
 DeleteReturnedRow(view, h) ==
     LET value == view.rows[h]

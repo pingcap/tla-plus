@@ -4,7 +4,7 @@
     "Marker": "d",
     "EntryKind": "insert",
     "ReuseValue": true,
-    "FixedLookup": false,
+    "FixedLookup": true,
     "SQLMode": "ondup",
     "ReadMode": "refresh",
     "FinishMode": "commit",
@@ -26,7 +26,8 @@
       "constants": {
         "Marker": "d",
         "SQLMode": "lookup",
-        "ReadMode": "old"
+        "ReadMode": "old",
+        "FixedLookup": false
       },
       "checks": [
         "LookupMatchesReadView"
@@ -37,7 +38,8 @@
       "name": "d-fresh-read-original",
       "constants": {
         "Marker": "d",
-        "SQLMode": "lookup"
+        "SQLMode": "lookup",
+        "FixedLookup": false
       },
       "checks": [
         "LookupMatchesReadView"
@@ -59,7 +61,8 @@
     {
       "name": "d-ondup-original",
       "constants": {
-        "Marker": "d"
+        "Marker": "d",
+        "FixedLookup": false
       },
       "checks": [
         "SQLResultCorrect"
@@ -83,7 +86,8 @@
         "Marker": "d",
         "SQLMode": "ignore",
         "EntryKind": "insert",
-        "ReuseValue": false
+        "ReuseValue": false,
+        "FixedLookup": false
       },
       "checks": [
         "SQLResultCorrect"
@@ -110,7 +114,8 @@
         "Marker": "d",
         "SQLMode": "ignore",
         "EntryKind": "delete",
-        "ReuseValue": false
+        "ReuseValue": false,
+        "FixedLookup": false
       },
       "checks": [
         "SQLResultCorrect"
@@ -135,7 +140,8 @@
       "name": "d-replace-statement-rollback",
       "constants": {
         "Marker": "d",
-        "SQLMode": "replace"
+        "SQLMode": "replace",
+        "FixedLookup": false
       },
       "checks": [],
       "coverage": "NoScenarioReached"
@@ -144,7 +150,8 @@
       "name": "d-replace-original-error",
       "constants": {
         "Marker": "d",
-        "SQLMode": "replace"
+        "SQLMode": "replace",
+        "FixedLookup": false
       },
       "checks": [
         "SQLResultCorrect"
@@ -167,7 +174,8 @@
       "name": "d-transaction-rollback",
       "constants": {
         "Marker": "d",
-        "FinishMode": "rollback"
+        "FinishMode": "rollback",
+        "FixedLookup": false
       },
       "checks": [
         "SQLResultCorrect"
@@ -179,7 +187,8 @@
       "constants": {
         "Marker": "d",
         "SQLMode": "plain",
-        "ReuseValue": false
+        "ReuseValue": false,
+        "FixedLookup": false
       },
       "checks": [
         "SQLResultCorrect"
@@ -204,7 +213,8 @@
       "constants": {
         "Marker": "m",
         "SQLMode": "lookup",
-        "ReadMode": "old"
+        "ReadMode": "old",
+        "FixedLookup": false
       },
       "checks": [
         "LookupMatchesReadView"
@@ -215,7 +225,8 @@
       "name": "m-fresh-read-original",
       "constants": {
         "Marker": "m",
-        "SQLMode": "lookup"
+        "SQLMode": "lookup",
+        "FixedLookup": false
       },
       "checks": [
         "LookupMatchesReadView"
@@ -237,7 +248,8 @@
     {
       "name": "m-ondup-original",
       "constants": {
-        "Marker": "m"
+        "Marker": "m",
+        "FixedLookup": false
       },
       "checks": [
         "SQLResultCorrect"
@@ -261,7 +273,8 @@
         "Marker": "m",
         "SQLMode": "ignore",
         "EntryKind": "insert",
-        "ReuseValue": false
+        "ReuseValue": false,
+        "FixedLookup": false
       },
       "checks": [
         "SQLResultCorrect"
@@ -288,7 +301,8 @@
         "Marker": "m",
         "SQLMode": "ignore",
         "EntryKind": "delete",
-        "ReuseValue": false
+        "ReuseValue": false,
+        "FixedLookup": false
       },
       "checks": [
         "SQLResultCorrect"
@@ -313,7 +327,8 @@
       "name": "m-replace-statement-rollback",
       "constants": {
         "Marker": "m",
-        "SQLMode": "replace"
+        "SQLMode": "replace",
+        "FixedLookup": false
       },
       "checks": [],
       "coverage": "NoScenarioReached"
@@ -322,7 +337,8 @@
       "name": "m-replace-original-error",
       "constants": {
         "Marker": "m",
-        "SQLMode": "replace"
+        "SQLMode": "replace",
+        "FixedLookup": false
       },
       "checks": [
         "SQLResultCorrect"
@@ -345,7 +361,8 @@
       "name": "m-transaction-rollback",
       "constants": {
         "Marker": "m",
-        "FinishMode": "rollback"
+        "FinishMode": "rollback",
+        "FixedLookup": false
       },
       "checks": [
         "SQLResultCorrect"
@@ -357,7 +374,8 @@
       "constants": {
         "Marker": "m",
         "SQLMode": "plain",
-        "ReuseValue": false
+        "ReuseValue": false,
+        "FixedLookup": false
       },
       "checks": [
         "SQLResultCorrect"
@@ -381,7 +399,8 @@
       "name": "bad-statement-rollback-control",
       "constants": {
         "SQLMode": "replace",
-        "InjectBadRollback": true
+        "InjectBadRollback": true,
+        "FixedLookup": false
       },
       "checks": [],
       "expect": "FailedStatementPreservesPriorWrites"

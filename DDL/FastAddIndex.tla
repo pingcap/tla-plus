@@ -5,6 +5,8 @@ EXTENDS Integers, FiniteSets, TLC
 \* PreFixWriteOnlyBackfill=TRUE models the bug fixed by pingcap/tidb#74297.
 \* PreFixDuplicateLookup=TRUE models the same-handle tombstone lookup before
 \* pingcap/tidb#74429.
+\* PreFixRetainedTempInsertLookup=TRUE trusts retained d/m inserts before the
+\* current-PR fix that reads the normal key once its contents are authoritative.
 \* PreFixSkippedTempCleanup=TRUE retains skipped temporary history before
 \* the merge-worker cleanup fix in pingcap/tidb#74429.
 \* Each row has either one indexed value or no row. A pair is <<row, value>>.
@@ -12,6 +14,7 @@ CONSTANTS Nodes, Sessions, Rows, Values, NoValue, EnableMDL,
           UniqueIndex, SkipUniqueCheck, TxnMode, CommitMode,
           SkipReadyBarrier, SkipSchemaCheck, SkipAsyncWindow,
           PreFixWriteOnlyBackfill, PreFixDuplicateLookup,
+          PreFixRetainedTempInsertLookup,
           PreFixSkippedTempCleanup,
           AllowReadOnlyTxnStart
 ASSUME /\ Nodes # {} /\ Sessions # {} /\ Rows # {} /\ Values # {}
@@ -26,6 +29,7 @@ ASSUME /\ Nodes # {} /\ Sessions # {} /\ Rows # {} /\ Values # {}
        /\ SkipAsyncWindow \in BOOLEAN
        /\ PreFixWriteOnlyBackfill \in BOOLEAN
        /\ PreFixDuplicateLookup \in BOOLEAN
+       /\ PreFixRetainedTempInsertLookup \in BOOLEAN
        /\ PreFixSkippedTempCleanup \in BOOLEAN
        /\ AllowReadOnlyTxnStart \in BOOLEAN
 
@@ -64,6 +68,8 @@ IndexDelete(i, r, v) == i \ PairFor(r, v)
 IndexDeleteKey(i, r, v) ==
     IF UniqueIndex THEN i \ {<<q, v>> : q \in Rows}
     ELSE IndexDelete(i, r, v)
+\* Distinct writes preserve other handles' latest entries, including writes
+\* that skip duplicate checking. The map abstracts the retained encoded history.
 TempWrite(t, r, v, mark) ==
     IF v = NoValue THEN t ELSE [t EXCEPT ![<<r, v>>] = mark]
 LatestTempWrite(t, r, v) ==
@@ -78,9 +84,25 @@ CurrentTemp(r, v) ==
     IF UniqueIndex /\ latestTemp[v] # <<r, v>>
     THEN "absent" ELSE tempIndex[<<r, v>>]
 TempLive(r, v) == CurrentTemp(r, v) \in {"dAdd", "bAdd", "mAdd"}
+NormalKeyIsCurrent(ver, mark) ==
+    mark \in {"mAdd", "mDelete"} \/
+    (mark \in {"dAdd", "dDelete"} /\ ver \in {4, 5})
+TempInsertVisible(ver, r, v) ==
+    TempLive(r, v) /\
+    (PreFixRetainedTempInsertLookup \/
+     ~NormalKeyIsCurrent(ver, CurrentTemp(r, v)))
+\* tempIndex retains the last record for each handle/value, equivalent to
+\* stopping at the first matching owner in a reverse scan of physical history.
+\* INSERTs and m deletes stop the scan without suppressing the normal key;
+\* d deletes also preserve it for a double-writing reader.
+OwnerHistoryDeletesNormal(ver, r, v) ==
+    tempIndex[<<r, v>>] = "bDelete" \/
+    (tempIndex[<<r, v>>] = "dDelete" /\ ver \notin {4, 5})
 \* Inapplicable/Public readers use only the normal key. Earlier unique readers
-\* use the current temp insert, or check the normal owner's row when a temp
-\* delete names a different handle. When a delete has the same normal handle,
+\* use the normal key for m inserts, and for d inserts read with double-write
+\* schema; other temp inserts return their stored handle. A temp delete naming
+\* a different handle checks the normal owner's retained history, then its row.
+\* With the same handle,
 \* an mDelete cannot hide that key; a dDelete cannot hide it from a Merging
 \* reader. A bDelete, or a dDelete read before Merging, can hide a stale key.
 \* The pre-fix lookup incorrectly hid the normal key for every delete marker.
@@ -89,16 +111,18 @@ NormalLive(ver, r, v) ==
         mark == IF current \in Pairs THEN tempIndex[current] ELSE "absent"
     IN <<r, v>> \in normalIndex /\
        (ver >= 6 \/
-        IF UniqueIndex /\ mark \in {"dAdd", "bAdd", "mAdd"} THEN FALSE
+        IF UniqueIndex /\ mark \in {"dAdd", "bAdd", "mAdd"}
+        THEN ~PreFixRetainedTempInsertLookup /\ NormalKeyIsCurrent(ver, mark)
         ELSE IF UniqueIndex /\ mark \in {"dDelete", "bDelete", "mDelete"}
-                /\ current[1] # r THEN rows[r] # NoValue
+                /\ current[1] # r
+        THEN ~OwnerHistoryDeletesNormal(ver, r, v) /\ rows[r] # NoValue
         ELSE mark \notin {"dDelete", "bDelete", "mDelete"} \/
              (~PreFixDuplicateLookup /\
-              (mark = "mDelete" \/ (mark = "dDelete" /\ ver \in {4, 5}))))
+              NormalKeyIsCurrent(ver, mark)))
 VisibleOwners(ver, v) ==
     {q \in Rows :
         NormalLive(ver, q, v) \/
-        (ver \in {2, 3, 4, 5} /\ TempLive(q, v))}
+        (ver \in {2, 3, 4, 5} /\ TempInsertVisible(ver, q, v))}
 UniqueCandidate(c, v) ==
     IF ~UniqueIndex \/ SkipUniqueCheck \/ v = NoValue \/
        txnVersion[c] < 2 THEN TRUE
@@ -507,16 +531,26 @@ NoDuplicateRows ==
     \A r1, r2 \in Rows :
         r1 = r2 \/ rows[r1] = NoValue \/ rows[r1] # rows[r2]
 SuccessHasNoDuplicates == stage < 6 \/ NoDuplicateRows
-\* FetchDuplicatedHandleForTempIndexKey returns the current temp insert's
-\* handle without consulting an older normal entry for the same unique value.
+\* Inserts written before double-write still supply the duplicate handle unless
+\* a d marker is read by a ReadyToMerge/Merging schema. The historical switch
+\* also lets retained d/m inserts win after the normal key has changed.
 CurrentTempInsertWins ==
     UniqueIndex =>
       \A p \in Pairs :
         (latestTemp[p[2]] = p /\ TempLive(p[1], p[2])) =>
           \A ver \in {2, 3, 4, 5} :
-            VisibleOwners(ver, p[2]) = {p[1]}
-\* A delete for another handle falls back to the normal owner's row. An
-\* absent owner must not prevent reuse of the indexed value.
+            TempInsertVisible(ver, p[1], p[2]) =>
+              VisibleOwners(ver, p[2]) = {p[1]}
+\* The normal owner may be absent or different from a retained insert's handle.
+\* This checks the lookup contract independently of the row-based SQL oracles.
+CurrentMergeInsertUsesNormalOwner ==
+    (UniqueIndex /\ ~PreFixRetainedTempInsertLookup) =>
+      \A p \in Pairs, ver \in {2, 3, 4, 5} :
+        (latestTemp[p[2]] = p /\ TempLive(p[1], p[2]) /\
+         NormalKeyIsCurrent(ver, tempIndex[p])) =>
+          VisibleOwners(ver, p[2]) = {r \in Rows : <<r, p[2]>> \in normalIndex}
+\* A delete for another handle first consults the owner's latest retained entry.
+\* Without a suppressing owner delete, the existing row check remains required.
 DifferentHandleDeleteChecksRow ==
     UniqueIndex =>
       \A p \in Pairs :
@@ -524,7 +558,8 @@ DifferentHandleDeleteChecksRow ==
          tempIndex[p] \in {"dDelete", "bDelete", "mDelete"}) =>
           \A r \in Rows \ {p[1]}, ver \in {2, 3, 4, 5} :
             NormalLive(ver, r, p[2]) <=>
-              (<<r, p[2]>> \in normalIndex /\ rows[r] # NoValue)
+              (<<r, p[2]>> \in normalIndex /\
+               ~OwnerHistoryDeletesNormal(ver, r, p[2]) /\ rows[r] # NoValue)
 \* A unique temp key can contain history for multiple handles. Retiring one
 \* replayable record also removes the current record for that value from storage.
 OtherCurrentHistory(p) ==

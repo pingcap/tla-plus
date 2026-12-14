@@ -1,25 +1,33 @@
 # Fast Add Index TLC models
 
 Aligned with [pingcap/tidb#74429](https://github.com/pingcap/tidb/pull/74429)
-at commit `3a0ed3a10fa7c7dee36d89bd75cde795fd87d5b1`.
-The original core and retained-entry witnesses preserve that baseline. The SQL
-and history/DML suites below also check the local minimal fix, selected by
-`FixedLookup = TRUE`, alongside the original behavior. The focused different-handle
-and mixed-history suites check remaining behavior with the source lookup.
+at commit `84ff159a6978d87de8842efb3c909a3ef7f91af3`, including the
+normal-owner history fix in `pkg/table/tables/index.go`.
+Current models include reader-aware retained-INSERT lookup, semantic duplicate
+checks for INSERT IGNORE, skipped-history cleanup, and DeleteOnly rollback.
+The owner-history fix consults existing history for different-handle DELETEs
+and preserves that history on unchecked unique writes, including INSERT IGNORE.
+`FixedLookup = TRUE` selects this behavior in the SQL and history/DML suites; explicit
+`FALSE` cases preserve the older lookup as historical controls. The core model
+uses `PreFixRetainedTempInsertLookup = FALSE` for the current INSERT behavior.
 
-The retained-entry witnesses below expose false-duplicate and wrong-owner
-lookups in this PR revision. Passing the earlier structural checks does not
-establish duplicate-lookup correctness.
+Earlier different-handle DELETE counterexamples now pass: a surviving normal
+owner whose row moved to another indexed value is excluded using its
+latest temporary record. Historical lookup and erased-history controls retain
+the wrong-row ON DUPLICATE KEY UPDATE violations.
 
 `FastAddIndex.tla` uses `Clients == Nodes \X Sessions`: each node has every
 listed session. The bounded configurations below are intended to be run from
-`DDL/` with a Java 21 runtime and a `tla2tools.jar` on the classpath:
+`DDL/` with a Java 21 runtime and a `tla2tools.jar` on the classpath.
+The Python runner requires a TLC version supporting `-noGenerateSpecTE`;
+verification used TLC `2026.12.11.044615` (revision `308bdb6`):
 
 ```sh
 cd DDL
 java -cp /path/to/tla2tools.jar tlc2.TLC -workers 1 -config FastAddIndexSmoke.cfg FastAddIndex.tla
 java -cp /path/to/tla2tools.jar tlc2.TLC -workers 1 -config FastAddIndexUnique.cfg FastAddIndex.tla
 java -cp /path/to/tla2tools.jar tlc2.TLC -workers 1 -config FastAddIndexUniqueValues.cfg FastAddIndex.tla
+java -cp /path/to/tla2tools.jar tlc2.TLC -workers 1 -config FastAddIndexOwnerHistoryTest.cfg FastAddIndexOwnerHistoryTest.tla
 java -cp /path/to/tla2tools.jar tlc2.TLC -workers 1 -config FastAddIndexSentinel.cfg FastAddIndexSentinel.tla
 java -cp /path/to/tla2tools.jar tlc2.TLC -workers 1 -config FastAddIndexConcurrent.cfg FastAddIndex.tla
 java -cp /path/to/tla2tools.jar tlc2.TLC -workers 1 -config FastAddIndexConcurrentWitness.cfg FastAddIndex.tla
@@ -33,6 +41,7 @@ java -cp /path/to/tla2tools.jar tlc2.TLC -workers 1 -config FastAddIndexRetained
 | `FastAddIndexSmoke.cfg` | 1 node, 1 session, 1 row, 1 value | No invariant violation. |
 | `FastAddIndexUnique.cfg` | 1 node, 2 sessions, 2 rows, 1 value | No invariant violation. |
 | `FastAddIndexUniqueValues.cfg` | 1 node, 1 session, 2 rows, 2 values | No invariant or action-property violation; covers updates that free an old indexed value for reuse. |
+| `FastAddIndexOwnerHistoryTest.cfg` | Deterministic moved-owner and key-reuse schedule | No invariant violation; the earlier owner's delete prevents a false duplicate and permits reuse. |
 | `FastAddIndexSentinel.cfg` | 2 nodes, 1 session, including a negative node and session value | No invariant or assumption violation. The companion module checks that `NoClient` is outside `Clients`. |
 | `FastAddIndexConcurrent.cfg` | 2 nodes, 2 sessions per node, 1 row, 1 value | No invariant violation with current TiDB WriteOnly `d*` records. |
 | `FastAddIndexConcurrentWitness.cfg` | Same bound, with pre-fix WriteOnly `b*` records | `FinishedIndexCorrect` is violated, reproducing the bug fixed by [pingcap/tidb#74297](https://github.com/pingcap/tidb/pull/74297). |
@@ -76,19 +85,26 @@ normal key under the retained `bDelete` and inserts a duplicate. Match the
 preserves the other row's normal key, but retires the processed temporary
 history before moving on.
 
-For a temporary insert, duplicate lookup returns its current handle and ignores
-the normal entry, even when that entry is newer. Index creation rejects every
-returned duplicate handle, including the candidate row's own handle. For a
-delete naming a different handle from the normal owner, lookup checks whether
-the normal owner's row still exists.
-`CurrentTempInsertWins` and `DifferentHandleDeleteChecksRow` check agreement with
-these implementation branches; they are not independent SQL-correctness oracles.
+For an `m` INSERT, or a `d` INSERT read in ReadyToMerge/Merging, duplicate
+lookup uses the normal entry, including its absence. Other temporary-key reads
+use the temporary handle; Inapplicable/Public readers use only normal keys. Index creation
+rejects every returned duplicate handle, including the candidate row's own
+handle, but can reuse a freed key while retaining temporary history. For a
+delete naming a different handle from the normal owner, lookup first checks
+that owner's latest earlier record. A `b` DELETE, or a `d` DELETE read before
+ReadyToMerge, hides the stale normal key. A newer INSERT or authoritative DELETE
+stops the search. Without such a pending delete, lookup checks whether the
+normal owner's row still exists; it does not decode the row's indexed value.
+`CurrentTempInsertWins`, `CurrentMergeInsertUsesNormalOwner`, and
+`DifferentHandleDeleteChecksRow` check agreement with these implementation
+branches; they are not independent SQL-correctness oracles.
 `FastAddIndexUniqueValues.cfg` also permits value-changing updates, which the
 one-value configs cannot express.
 
 `FastAddIndex.tla` keeps one replay record per row/value and tracks the current
 temporary key per unique value in `latestTemp`. A newer marker for another
-handle supersedes an older `bDelete` during lookup. Processing a replayable
+handle becomes current without erasing the normal owner's pending delete.
+Processing a replayable
 `b` record retires the whole temporary key for readers, including `d` or `m`
 history for other handles. `WholeUniqueTempKeyRetired` checks that step. The
 per-row/value records remain available for merge replay; the model does not
@@ -98,7 +114,7 @@ focused `FastAddIndexMergeHistory.tla` model below checks that atomic key cleanu
 The companion models below cover retained-entry lookup, merge history, rollback,
 and SQL statement paths with focused bounds; they are not a combined state space.
 
-## Retained temporary entries: current PR counterexamples
+## Retained temporary entries: current regressions and historical witnesses
 
 `FastAddIndexRetainedEntry.tla` extends the core model without changing its
 transitions. It adds independent requirements based on row ownership after
@@ -118,10 +134,10 @@ and one requirement so an earlier violation cannot hide the other case.
 
 | Config | Marker | Expected result on the current PR |
 | --- | --- | --- |
-| `FastAddIndexRetainedEntryDNoOwnerWitness.cfg` | `[d]` | `RetainedEntryNoFalseDuplicate` violation. |
-| `FastAddIndexRetainedEntryDWrongOwnerWitness.cfg` | `[d]` | `RetainedEntryCorrectOwner` violation. |
-| `FastAddIndexRetainedEntryMNoOwnerWitness.cfg` | `[m]` | `RetainedEntryNoFalseDuplicate` violation. |
-| `FastAddIndexRetainedEntryMWrongOwnerWitness.cfg` | `[m]` | `RetainedEntryCorrectOwner` violation. |
+| `FastAddIndexRetainedEntryDNoOwnerWitness.cfg` | `[d]` | No invariant violation. |
+| `FastAddIndexRetainedEntryDWrongOwnerWitness.cfg` | `[d]` | No invariant violation. |
+| `FastAddIndexRetainedEntryMNoOwnerWitness.cfg` | `[m]` | No invariant violation. |
+| `FastAddIndexRetainedEntryMWrongOwnerWitness.cfg` | `[m]` | No invariant violation. |
 
 Run from `DDL/`:
 
@@ -132,10 +148,13 @@ for scenario in DNoOwner DWrongOwner MNoOwner MWrongOwner; do
 done
 ```
 
-Each run is expected to exit with code 12 and the named invariant violation.
-A parser error, configuration error, deadlock, or a different violated property
-does not establish the intended witness. These are current-code counterexamples,
-not historical configurations with a fix disabled.
+These filenames are retained for continuity, but the current configurations
+must now complete exhaustively without a violation. Their `LegacyWitness.cfg`
+companions set `PreFixRetainedTempInsertLookup = TRUE` and must exit with code
+12: the `NoOwner` cases violate `RetainedEntryNoFalseDuplicate`, and the
+`WrongOwner` cases violate `RetainedEntryCorrectOwner`. A parser error,
+configuration error, deadlock, or a different violated property does not
+establish the intended historical witness.
 
 The oracle assumes a current read observing the modeled committed rows. It does
 not model per-session read timestamps or the complete `ON DUPLICATE KEY UPDATE`
@@ -152,8 +171,9 @@ freed value. Rows, normal keys, and temporary keys are stored together in
 three coherent logical read versions.
 
 The model executes ON DUPLICATE using the returned handle, models IGNORE's
-raw-key warning/skip path, and separates REPLACE's staged deletion, repeated
-lookup, statement rollback, and transaction commit. An earlier successful
+semantic duplicate check (or its historical raw-key warning/skip path), and
+separates REPLACE's staged deletion, repeated lookup, statement rollback, and
+transaction commit. An earlier successful
 payload update must survive a later failed statement but must disappear on
 transaction rollback. Expected SQL results are computed independently from
 the immutable statement input rows, including earlier transaction writes.
@@ -169,13 +189,15 @@ filters overwritten records, merges each physical key atomically, then deletes
 or reuses the indexed value and performs another lookup. It includes mixed
 `[d]`, `[b]`, `[m]` histories, same-handle overwrites, skipped replay, and a
 pre-merge different-handle delete whose normal owner still exists at another
-indexed value. That last case remains a separate defect; the local INSERT
-lookup fix preserves the DELETE branch.
+indexed value. That case now passes with the PR's owner-history fix; its
+historical lookup control still violates the independent owner oracle.
 
 `FastAddIndexLookup.tla` contains the source lookup translation shared by these
-companions. `FixedLookup` changes eligible INSERT records to use the normal key
-and changes SQL IGNORE to consult duplicate semantics for temporary keys. It
-does not change marker encoding or grant unconditional authority to DELETE
+companions. `FixedLookup = TRUE` uses the current PR's normal-key lookup for
+eligible INSERT records, semantic temporary-key duplicate checks for IGNORE,
+and the owner-history fix. Current IGNORE writes append to the existing
+history instead of discarding earlier records.
+It does not change marker encoding or grant unconditional authority to DELETE
 records. The row-based semantic oracles are in the consumers, not this helper.
 
 ## Different-handle `[b]` delete and ON DUPLICATE KEY UPDATE
@@ -183,16 +205,19 @@ records. The row-based semantic oracles are in the consumers, not this helper.
 `FastAddIndexDifferentHandleDML.tla` fixes a three-handle, two-value schedule.
 While Running, handle 1 moves from value 10 to 20, handle 2 inserts and deletes
 value 10, and the physical key retains `[b]` deletes. A Merging reader uses a
-fresh coherent view before that key is merged. The source lookup can return
-handle 1 for value 10 even though handle 1 now owns value 20. An `ON DUPLICATE
-KEY UPDATE` statement then increments handle 1's non-indexed payload instead
-of inserting handle 3. The independent row and statement oracles expose these
-as separate violations:
+fresh coherent view before that key is merged. The earlier PR revision returned
+handle 1 for value 10 even though handle 1 now owns value 20, causing ON DUPLICATE KEY
+UPDATE to increment the wrong payload. The current PR sees handle 1's earlier
+delete and inserts handle 3. Independent row and statement oracles check both
+plain and IGNORE intermediate writes:
 
 | Case | Expected result |
 | --- | --- |
-| `premerge-different-delete-wrong-owner` | `WrongHandleNeverReturned` violation. |
-| `premerge-ondup-updates-wrong-c` | `ODKUOutcomeCorrect` violation. |
+| `premerge-different-delete-wrong-owner` | Exhaustive pass and `NoScenarioReached` reachability violation. |
+| `premerge-ondup-updates-wrong-c` | Exhaustive pass and `NoScenarioReached` reachability violation. |
+| `premerge-ignore-keeps-owner-delete` | Exhaustive pass and `NoScenarioReached` reachability violation. |
+| `premerge-ignore-ondup-inserts-row3` | Exhaustive pass and `NoScenarioReached` reachability violation. |
+| `premerge-ignore-erased-history-control` | `ODKUOutcomeCorrect` violation with `PreserveHistory = FALSE`. |
 | `running-old-view-observation` | Exhaustive pass and `NoScenarioReached` reachability violation; the old Running view may legitimately return handle 1. |
 | `postmerge-lookup-control` | Exhaustive pass and `NoScenarioReached` reachability violation. |
 | `postmerge-ondup-inserts-row3` | Exhaustive pass and `NoScenarioReached` reachability violation. |
@@ -215,8 +240,8 @@ refreshes its coherent read view for each lookup.
 | --- | --- |
 | `mixed-a-post-delete` | A's skipped `[b]` delete retires the whole key; exhaustive pass and `NoDeleteProbeReached` reachability violation. |
 | `mixed-a-post-reuse` | The same retired key permits the new owner; exhaustive pass and `NoReuseProbeReached` reachability violation. |
-| `mixed-b-post-delete-stale-h2` | B's `[b]` insert is overwritten by `[m]`; no replay retires the key, and the retained history causes a `PostDeleteNoOwner` violation. |
-| `mixed-b-post-reuse-stale-h2` | After reuse, the retained history causes a `PostReuseCorrectOwner` violation. |
+| `mixed-b-post-delete-stale-h2` | B's `[b]` insert is overwritten by `[m]`; the retained key resolves against the absent normal key. Exhaustive pass and `NoDeleteProbeReached` reachability violation. |
+| `mixed-b-post-reuse-stale-h2` | The retained `[m]` INSERT resolves to the new normal owner. Exhaustive pass and `NoReuseProbeReached` reachability violation. |
 
 Each schedule uses one non-NULL indexed value and three handles. These are
 finite checks of the modeled source lookup and merge rules, not a full MVCC,
@@ -244,16 +269,22 @@ committed effect, required history, and relevant rollback events must actually
 occur. A parser error, timeout, different violation, or unreachable scenario
 fails the run. The deliberately broken statement-rollback control must fail
 its preservation invariant. A successful runner result means every expected
-outcome was reproduced, including original-code and separately documented
-remaining-bug witnesses; it is not a claim that all modeled code is correct.
+outcome was reproduced, including original-code and fault-injection witnesses;
+it is not a claim that all modeled code is correct.
 
-The earlier two-manifest verification on 2026-12-14 matched 65 cases / 109
-TLC runs: 44 exhaustive passes, 44 reachability witnesses, 18 original-code
-stale-entry violations, two separate different-handle DELETE violations, and
-one deliberate rollback fault. The default run now includes the focused
-manifests above; use its `summary.json` for the current totals. These schedules
-do not exercise rejected merges, even though publication requires a successful
-merge and `RejectedMergeUnchanged` is checked.
+Verification on 2026-12-14 matched all 77 cases / 133 TLC runs: 56 exhaustive
+passes, 56 reachability witnesses, and 21 expected negative controls (18
+historical stale-entry violations, one historical different-handle DELETE
+violation, one erased-history violation, and one deliberate rollback fault).
+The pinned PR head also matched all 34 standalone configurations: 20 exhaustive
+passes and 14 expected witnesses, with no unexpected violations in either run.
+The three former current-PR violations now pass, along with two new IGNORE
+history-preservation cases. Separately, the core `UniqueValues` configuration
+passed 3,843,953 distinct states, each current retained-entry configuration
+passed 332,497 states, and the new owner-history regression passed 23 states
+after failing before the fix. These schedules do not
+exercise rejected merges, even though publication requires a successful merge
+and `RejectedMergeUnchanged` is checked.
 
 Check the source lookup helper independently from `DDL/`:
 
@@ -295,11 +326,16 @@ larger `FastAddIndex.tla` model checks later DML and index correctness.
 ## Rollback from Running
 
 `FastAddIndexRollback.tla` starts with a WriteReorganization/Running index and
-an existing `b` marker. Failure publishes DeleteReorganization, preserving
-Running marker writes. It models a repeated conversion in one DDL step, two
-nodes loading the rollback schema independently, and removal after schema
-sync. The historical toggles reproduce the previous DeleteOnly transition and
-a second conversion that changes the first transition's schema version.
+an existing `b` marker. Current rollback publishes DeleteOnly, waits for schema
+sync, then publishes DeleteReorganization and waits again before removing the
+index. Rollback DML uses each node's loaded schema: DeleteOnly writes `d`, and
+DeleteReorganization/Running writes `b`. Both preserve the earlier key's marker.
+
+The model includes repeated conversion in one DDL step. The guard preserves
+the first transition's schema version. Without it, reconverting unchanged
+DeleteOnly metadata returns zero and loses the recorded step-outcome version.
+`PreserveRunningPhase = TRUE` separately selects the earlier PR revision's
+direct DeleteReorganization transition; the current config sets it to FALSE.
 
 ```sh
 java -cp /path/to/tla2tools.jar tlc2.TLC -workers 1 -deadlock -config FastAddIndexRollback.cfg FastAddIndexRollback.tla
@@ -307,12 +343,14 @@ java -cp /path/to/tla2tools.jar tlc2.TLC -workers 1 -deadlock -config FastAddInd
 java -cp /path/to/tla2tools.jar tlc2.TLC -workers 1 -deadlock -config FastAddIndexRollbackDoubleConversionWitness.cfg FastAddIndexRollback.tla
 ```
 
-The fixed config expects no violation. The legacy-phase witness must violate
-`RollbackDMLWritesBackfillMarker` after one node loads DeleteOnly while another
-has not. The double-conversion witness must violate `FirstTransitionStable`.
-The existing `b` marker and the rollback DML marker represent different keys;
-the model does not assume the old path erased the existing marker. It omits row
-contents, delete-range GC, owner failover, and lease duration.
+The current config expects no violation, checking the initial DeleteOnly state,
+marker selection, preserved first version, and synchronization before removal.
+The legacy-phase witness must violate `CurrentRollbackStartsDeleteOnly`.
+The double-conversion witness must violate `FirstTransitionStable` when the
+step-outcome version becomes zero. These controls check source alignment and
+version preservation; the earlier rollback phase is not itself claimed to be a
+SQL-correctness defect. The model omits row contents, delete-range GC, owner
+failover, and lease duration.
 
 ## INSERT, IGNORE, ON DUPLICATE KEY UPDATE, and REPLACE
 
@@ -334,8 +372,10 @@ java -cp /path/to/tla2tools.jar tlc2.TLC -workers 1 -deadlock -config FastAddInd
 
 The four fixed configs and `HistoricalIgnore` expect no violation. The other
 historical configs must violate committed uniqueness or their expected final
-rows after `OldDML` and `CommitOld`. IGNORE checks raw temporary-key existence
-and warns, so changing duplicate-handle lookup does not change its outcome.
+rows after `OldDML` and `CommitOld`. Current IGNORE resolves the duplicate
+handle; historical IGNORE checks raw temporary-key existence. Both skip the
+candidate in this focused schedule because the restored value has a live owner.
+The broader SQL suite checks freed values where their outcomes differ.
 `FailedCommitWitness` must violate `NoFailedStatementCommit` after a duplicate
 plain INSERT followed by a COMMIT that preserves the rows and index.
 ON DUPLICATE KEY UPDATE and REPLACE use the changed handle lookup. This model
@@ -348,7 +388,9 @@ These are finite safety checks, not an unbounded correctness or liveness proof.
 The core merge model abstracts the physical record list and atomic replay;
 the focused history model checks that contract separately. Cleanup covers keys
 processed by the updated worker, not ranges already checkpointed by an older
-worker. The rollback and SQL models use their stated focused schedules.
+worker. Likewise, the lookup fix cannot reconstruct temporary history already
+erased by an older unchecked writer; the erased-history control documents this
+limit. The rollback and SQL models use their stated focused schedules.
 The `-deadlock` flag disables deadlock checking for companion models whose
 completed scenarios intentionally have no enabled action. Core configurations
 retain deadlock checking.

@@ -91,13 +91,15 @@ DuplicateHandle(readerPhase) ==
             THEN normalOwner[1] ELSE None
        ELSE normalOwner[1]
 
-\* INSERT IGNORE checks the raw temp key and discards the duplicate row.
-\* ON DUPLICATE KEY UPDATE and REPLACE fetch the conflicting row's handle.
+\* Current INSERT IGNORE resolves the temporary key's duplicate handle before
+\* discarding a row, like ON DUPLICATE KEY UPDATE and REPLACE. Historical IGNORE
+\* only tested raw key existence. This schedule has a live owner in both modes.
 OldDML ==
     /\ phase = "reinserted" /\ oldTxn = "open"
     /\ oldSchema = "merging" /\ stmtResult = "none"
     /\ LET duplicate == DuplicateHandle(oldSchema) # None
-           ignored == DMLMode = "ignore" /\ tempKind # "absent"
+           ignored == DMLMode = "ignore" /\
+                        (IF HistoricalLookup THEN tempKind # "absent" ELSE duplicate)
        IN /\ stmtResult' = IF DMLMode = "plain" /\ duplicate
                              THEN "duplicate" ELSE "success"
           /\ pendingOp' = IF ignored THEN "none"

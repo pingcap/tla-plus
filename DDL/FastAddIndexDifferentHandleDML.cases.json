@@ -3,7 +3,9 @@
   "constants": {
     "ReadMode": "fresh",
     "ProbeTiming": "premerge",
-    "Statement": "lookup"
+    "Statement": "lookup",
+    "InsertMode": "plain",
+    "PreserveHistory": true
   },
   "invariants": [
     "TypeOK",
@@ -15,11 +17,31 @@
     {
       "name": "premerge-different-delete-wrong-owner",
       "checks": ["WrongHandleNeverReturned"],
-      "expect": "WrongHandleNeverReturned"
+      "coverage": "NoScenarioReached"
     },
     {
       "name": "premerge-ondup-updates-wrong-c",
       "constants": {"Statement": "ondup"},
+      "checks": ["ODKUOutcomeCorrect"],
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "premerge-ignore-keeps-owner-delete",
+      "constants": {"InsertMode": "ignore"},
+      "checks": ["WrongHandleNeverReturned"],
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "premerge-ignore-ondup-inserts-row3",
+      "constants": {"InsertMode": "ignore", "Statement": "ondup"},
+      "checks": ["WrongHandleNeverReturned", "ODKUOutcomeCorrect"],
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "premerge-ignore-erased-history-control",
+      "constants": {
+        "InsertMode": "ignore", "Statement": "ondup", "PreserveHistory": false
+      },
       "checks": ["ODKUOutcomeCorrect"],
       "expect": "ODKUOutcomeCorrect"
     },

@@ -16,7 +16,8 @@ EXTENDS FastAddIndexLookup
 \* Source: tables/index.go GenTempIdxKeyByState, index.create, index.Delete,
 \* FetchDuplicatedHandleForTempIndexKey; tablecodec.TempIndexValue;
 \* ddl/index_merge_tmp.go fetchTempIndexVals, batchCheckTemporaryUniqueKey,
-\* checkTempIndexKey, BackfillData. FixedLookup changes INSERT lookup only.
+\* checkTempIndexKey, BackfillData. FixedLookup selects retained-INSERT and
+\* prior-owner DELETE lookup fixes; FALSE preserves historical controls.
 CONSTANTS HistoryCase, ReuseValue, FixedLookup
 
 HistoryCases == {"dOnlyInsert", "mOnlyInsert", "dThenB", "bThenM",

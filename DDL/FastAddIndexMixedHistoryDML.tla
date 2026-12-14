@@ -168,7 +168,7 @@ ProbeReuse ==
                 !.reuseResult = DuplicateHandle(s.schemaVer, 10, v.normal,
                                                v.temp, v.rows, 0, 0)]
 
-Next == Add(1, "d", 1) \/ Add(2, "b", 3) \/ Add(2, "m", 5)
+Next == Add(1, "d", 2) \/ Add(2, "b", 3) \/ Add(2, "m", 5)
      \/ Delete(1, "d") \/ Delete(1, "b") \/ Delete(2, "m")
      \/ StartRunning \/ TakeSnapshot \/ ImportSnapshot \/ StartMerging
      \/ PinOldReader \/ MergeKey \/ Publish \/ DeleteTwo

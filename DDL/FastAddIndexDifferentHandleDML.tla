@@ -3,10 +3,14 @@ EXTENDS FastAddIndexSQLLookup, FiniteSets
 
 \* Bounded non-pipelined pessimistic RR. Key 10 is not merged in the witness.
 \* No new writes occur after the old reader takes its abstract FOR UPDATE locks.
-CONSTANTS ReadMode, ProbeTiming, Statement
+CONSTANTS ReadMode, ProbeTiming, Statement, InsertMode, PreserveHistory
 ASSUME /\ ReadMode \in {"old", "fresh"}
        /\ ProbeTiming \in {"premerge", "postmerge"}
        /\ Statement \in {"lookup", "ondup"}
+       /\ InsertMode \in {"plain", "ignore"}
+       /\ PreserveHistory \in BOOLEAN
+       /\ (InsertMode = "ignore" /\ ~PreserveHistory =>
+              ReadMode = "fresh" /\ ProbeTiming = "premerge")
        /\ (ReadMode = "old" =>
               ProbeTiming = "premerge" /\ Statement = "lookup")
 Handles == {1, 2, 3}
@@ -49,7 +53,8 @@ SkipOld ==
     /\ s' = [s EXCEPT !.phase = "move"]
 
 \* Running [b] writes leave the normal key pending DDL merge.
-\* Source: TiDB 3a0ed3a pkg/table/tables/index.go temp-index path.
+\* Source: TiDB PR #74429 at commit 84ff159a69,
+\* pkg/table/tables/index.go temp-index path.
 MoveOne ==
     /\ s.phase = "move"
     /\ LET next == [s.db EXCEPT !.rows[1] = 20,
@@ -58,10 +63,14 @@ MoveOne ==
        IN s' = [s EXCEPT !.db = next,
                         !.versions = Append(@, next), !.phase = "insertTwo"]
 \* Running same-handle [b] delete hides normal[10]=1 for row-2 insert.
+\* IGNORE has already performed this check when it calls DupKeyCheckSkip.
+\* PreserveHistory=FALSE injects the historical Encode(nil) loss of history.
 InsertTwo ==
     /\ s.phase = "insertTwo" /\ Lookup(3, s.db) = 0
     /\ LET next == [s.db EXCEPT !.rows[2] = 10,
-                     !.temp[10] = Append(@, Record("insert", 2, "b"))]
+                     !.temp[10] = IF InsertMode = "ignore" /\ ~PreserveHistory
+                                 THEN <<Record("insert", 2, "b")>>
+                                 ELSE Append(@, Record("insert", 2, "b"))]
        IN s' = [s EXCEPT !.db = next,
                         !.versions = Append(@, next), !.phase = "deleteTwo"]
 DeleteTwo ==
@@ -191,13 +200,15 @@ ScenarioCovered ==
          [] ProbeTiming = "premerge" /\ Statement = "lookup" ->
                s.txn = "observed" /\ s.schemaVer = 5 /\ s.readTS = 4
                /\ s.readView.rows[1] = 20 /\ s.readView.normal[10] = 1
-               /\ s.readView.temp[10][3] = Record("delete", 2, "b")
-               /\ s.duplicate = 1 /\ Owner(s.readView, 10) = 0
+               /\ s.readView.temp[10] = <<Record("delete", 1, "b"),
+                    Record("insert", 2, "b"), Record("delete", 2, "b")>>
+               /\ s.duplicate = 0 /\ Owner(s.readView, 10) = 0
          [] ProbeTiming = "premerge" /\ Statement = "ondup" ->
                s.txn = "committed" /\ s.schemaVer = 5 /\ s.readTS = 4
                /\ s.base.rows[1] = 20 /\ s.base.normal[10] = 1
-               /\ s.base.temp[10][3] = Record("delete", 2, "b")
-               /\ s.duplicate = 1 /\ s.db.c[1] = 1
+               /\ s.base.temp[10] = <<Record("delete", 1, "b"),
+                    Record("insert", 2, "b"), Record("delete", 2, "b")>>
+               /\ s.duplicate = 0 /\ s.db.c[1] = 0 /\ s.db.rows[3] = 10
                /\ Owner(s.base, 10) = 0
          [] ProbeTiming = "postmerge" /\ Statement = "lookup" ->
                s.txn = "observed" /\ s.merged /\ s.readTS = 5

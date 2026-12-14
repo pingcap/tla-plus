@@ -4,6 +4,8 @@ EXTENDS Integers, TLC
 \* A single add-index job that fails while WriteReorganization/Running.
 \* The job, index state, and schema version are modeled separately. The
 \* preexisting b marker is on one key; rollback DML writes a different key.
+\* Current rollback first publishes DeleteOnly, then DeleteReorganization.
+\* PreserveRunningPhase selects the earlier direct DeleteReorganization path.
 \* No row contents, GC, owner failover, or lease duration is modeled.
 CONSTANTS Nodes, PreserveRunningPhase, PreserveFirstConversion
 ASSUME /\ Nodes = {0, 1}
@@ -12,11 +14,17 @@ ASSUME /\ Nodes = {0, 1}
 
 VARIABLES step, job, indexState, backfillState, conversionCalls,
           rollbackVer, stepOutcomeVer, loaded, removalVer,
-          indexPresent, preexistingMarker, rollbackWriteMarker
+          indexPresent, preexistingMarker, rollbackWriteMarker, rollbackWriteState
 vars == <<step, job, indexState, backfillState, conversionCalls,
           rollbackVer, stepOutcomeVer, loaded, removalVer,
-          indexPresent, preexistingMarker, rollbackWriteMarker>>
+          indexPresent, preexistingMarker, rollbackWriteMarker, rollbackWriteState>>
 AllLoaded(v) == \A n \in Nodes : loaded[n] >= v
+InitialRollbackState ==
+    IF PreserveRunningPhase /\ (conversionCalls < 2 \/ PreserveFirstConversion)
+    THEN "DeleteReorganization" ELSE "DeleteOnly"
+LoadedRollbackState(n) ==
+    IF loaded[n] = rollbackVer THEN InitialRollbackState
+    ELSE "DeleteReorganization"
 
 Init ==
     /\ step = "Running"
@@ -31,6 +39,7 @@ Init ==
     /\ indexPresent = TRUE
     /\ preexistingMarker = "b"
     /\ rollbackWriteMarker = "none"
+    /\ rollbackWriteState = "none"
 
 \* convertAddIdxJob2RollbackJob publishes rollback metadata and records the
 \* version in keepRollbackTransition, even though the trigger error returns.
@@ -45,11 +54,12 @@ FirstConversion ==
     /\ rollbackVer' = 1
     /\ stepOutcomeVer' = 1
     /\ UNCHANGED <<backfillState, loaded, removalVer, indexPresent,
-                   preexistingMarker, rollbackWriteMarker>>
+                   preexistingMarker, rollbackWriteMarker, rollbackWriteState>>
 
 \* The ingest error path can call the converter again in the same step.
-\* Historically, a second call saw DeleteReorganization as the original
-\* state, fell through to DeleteOnly, and published another version.
+\* Without the guard, the earlier direct DeleteReorganization path publishes
+\* another version. Current DeleteOnly is unchanged, so updateVersionAndTableInfo
+\* returns zero and overwrites the step outcome that must synchronize version 1.
 SecondConversion ==
     /\ step = "InStep"
     /\ conversionCalls = 1
@@ -58,17 +68,19 @@ SecondConversion ==
     /\ IF PreserveFirstConversion
           THEN UNCHANGED <<indexState, rollbackVer, stepOutcomeVer>>
           ELSE /\ indexState' = "DeleteOnly"
-               /\ rollbackVer' = rollbackVer + 1
-               /\ stepOutcomeVer' = rollbackVer + 1
+               /\ rollbackVer' = IF PreserveRunningPhase THEN rollbackVer + 1
+                                   ELSE rollbackVer
+               /\ stepOutcomeVer' = IF PreserveRunningPhase THEN rollbackVer + 1
+                                      ELSE 0
     /\ UNCHANGED <<job, backfillState, loaded, removalVer,
-                   indexPresent, preexistingMarker, rollbackWriteMarker>>
+                   indexPresent, preexistingMarker, rollbackWriteMarker, rollbackWriteState>>
 
 CommitRollback ==
     /\ step = "InStep"
     /\ step' = "Published"
     /\ UNCHANGED <<job, indexState, backfillState, conversionCalls,
                    rollbackVer, stepOutcomeVer, loaded, removalVer,
-                   indexPresent, preexistingMarker, rollbackWriteMarker>>
+                   indexPresent, preexistingMarker, rollbackWriteMarker, rollbackWriteState>>
 
 SyncRollbackNode(n) ==
     /\ step = "Published"
@@ -77,7 +89,7 @@ SyncRollbackNode(n) ==
     /\ loaded' = [loaded EXCEPT ![n] = rollbackVer]
     /\ UNCHANGED <<step, job, indexState, backfillState, conversionCalls,
                    rollbackVer, stepOutcomeVer, removalVer, indexPresent,
-                   preexistingMarker, rollbackWriteMarker>>
+                   preexistingMarker, rollbackWriteMarker, rollbackWriteState>>
 
 FinishRollbackSync ==
     /\ step = "Published"
@@ -85,25 +97,26 @@ FinishRollbackSync ==
     /\ step' = "Synced"
     /\ UNCHANGED <<job, indexState, backfillState, conversionCalls,
                    rollbackVer, stepOutcomeVer, loaded, removalVer, indexPresent,
-                   preexistingMarker, rollbackWriteMarker>>
+                   preexistingMarker, rollbackWriteMarker, rollbackWriteState>>
 
-\* GenTempIdxKeyByState chooses b in DeleteReorganization/Running and d in
-\* DeleteOnly/Running. A node can use its loaded rollback schema while the
-\* other node is still behind. This does not erase the preexisting b marker.
+\* GenTempIdxKeyByState chooses d in DeleteOnly/Running and b after the
+\* DeleteReorganization transition. A node uses its own loaded schema while
+\* another node is behind; neither write erases the preexisting key's b marker.
 RollbackDMLDelete(n) ==
     /\ n \in Nodes
-    /\ step \in {"Published", "Synced"}
+    /\ step \in {"Published", "Synced", "DropTransitionPublished"}
     /\ loaded[n] >= rollbackVer
     /\ indexPresent
     /\ rollbackWriteMarker = "none"
-    /\ rollbackWriteMarker' = IF indexState = "DeleteReorganization"
-                              THEN "b" ELSE "d"
+    /\ rollbackWriteState' = LoadedRollbackState(n)
+    /\ rollbackWriteMarker' = IF LoadedRollbackState(n) = "DeleteOnly"
+                              THEN "d" ELSE "b"
     /\ UNCHANGED <<step, job, indexState, backfillState, conversionCalls,
                    rollbackVer, stepOutcomeVer, loaded, removalVer,
                    indexPresent, preexistingMarker>>
 
-\* onDropIndex removes the index from DeleteReorganization directly. The
-\* older DeleteOnly path needs one additional schema transition first.
+\* onDropIndex publishes DeleteReorganization from DeleteOnly, synchronizes
+\* that version, and removes the index on the following DDL step.
 AdvanceDeleteOnly ==
     /\ step = "Synced"
     /\ indexState = "DeleteOnly"
@@ -112,7 +125,7 @@ AdvanceDeleteOnly ==
     /\ step' = "DropTransitionPublished"
     /\ UNCHANGED <<job, backfillState, conversionCalls, rollbackVer,
                    stepOutcomeVer, loaded, indexPresent,
-                   preexistingMarker, rollbackWriteMarker>>
+                   preexistingMarker, rollbackWriteMarker, rollbackWriteState>>
 
 SyncDropNode(n) ==
     /\ step = "DropTransitionPublished"
@@ -121,7 +134,7 @@ SyncDropNode(n) ==
     /\ loaded' = [loaded EXCEPT ![n] = removalVer]
     /\ UNCHANGED <<step, job, indexState, backfillState, conversionCalls,
                    rollbackVer, stepOutcomeVer, removalVer, indexPresent,
-                   preexistingMarker, rollbackWriteMarker>>
+                   preexistingMarker, rollbackWriteMarker, rollbackWriteState>>
 
 FinishDropSync ==
     /\ step = "DropTransitionPublished"
@@ -129,7 +142,7 @@ FinishDropSync ==
     /\ step' = "Synced"
     /\ UNCHANGED <<job, indexState, backfillState, conversionCalls,
                    rollbackVer, stepOutcomeVer, loaded, removalVer, indexPresent,
-                   preexistingMarker, rollbackWriteMarker>>
+                   preexistingMarker, rollbackWriteMarker, rollbackWriteState>>
 
 RemoveIndex ==
     /\ step = "Synced"
@@ -143,7 +156,7 @@ RemoveIndex ==
                       ELSE removalVer + 1
     /\ UNCHANGED <<backfillState, conversionCalls, rollbackVer,
                    stepOutcomeVer, loaded, preexistingMarker,
-                   rollbackWriteMarker>>
+                   rollbackWriteMarker, rollbackWriteState>>
 
 SyncRemovalNode(n) ==
     /\ step = "RemovalPublished"
@@ -152,7 +165,7 @@ SyncRemovalNode(n) ==
     /\ loaded' = [loaded EXCEPT ![n] = removalVer]
     /\ UNCHANGED <<step, job, indexState, backfillState, conversionCalls,
                    rollbackVer, stepOutcomeVer, removalVer, indexPresent,
-                   preexistingMarker, rollbackWriteMarker>>
+                   preexistingMarker, rollbackWriteMarker, rollbackWriteState>>
 
 FinishRemovalSync ==
     /\ step = "RemovalPublished"
@@ -160,7 +173,7 @@ FinishRemovalSync ==
     /\ step' = "Done"
     /\ UNCHANGED <<job, indexState, backfillState, conversionCalls,
                    rollbackVer, stepOutcomeVer, loaded, removalVer, indexPresent,
-                   preexistingMarker, rollbackWriteMarker>>
+                   preexistingMarker, rollbackWriteMarker, rollbackWriteState>>
 
 Next == FirstConversion \/ SecondConversion \/ CommitRollback \/
         (\E n \in Nodes : SyncRollbackNode(n)) \/ FinishRollbackSync \/
@@ -185,20 +198,25 @@ TypeOK ==
     /\ indexPresent \in BOOLEAN
     /\ preexistingMarker = "b"
     /\ rollbackWriteMarker \in {"none", "b", "d"}
+    /\ rollbackWriteState \in {"none", "DeleteOnly", "DeleteReorganization"}
 
-\* Fixed-contract invariants. Historical configs select one at a time to
-\* obtain a short witness for the corresponding pre-fix transition.
-RunningRollbackPhase ==
-    job = "Rollingback" => indexState = "DeleteReorganization"
+\* Current-contract invariants. Historical configs disable one behavior to
+\* obtain a short witness for the earlier phase or lost step-outcome version.
+CurrentRollbackStartsDeleteOnly ==
+    (job = "Rollingback" /\ removalVer = 0) => indexState = "DeleteOnly"
 FirstTransitionStable ==
     (conversionCalls = 2 /\ job = "Rollingback") =>
        /\ rollbackVer = 1
        /\ stepOutcomeVer = 1
-       /\ indexState = "DeleteReorganization"
-RollbackDMLWritesBackfillMarker ==
-    rollbackWriteMarker # "none" => rollbackWriteMarker = "b"
+       /\ (removalVer = 0 => indexState = InitialRollbackState)
+RollbackDMLMarkerMatchesSchema ==
+    CASE rollbackWriteState = "DeleteOnly" -> rollbackWriteMarker = "d"
+      [] rollbackWriteState = "DeleteReorganization" -> rollbackWriteMarker = "b"
+      [] OTHER -> rollbackWriteMarker = "none"
 ExistingMarkerRetained == preexistingMarker = "b"
-SyncBeforeRemoval == ~indexPresent => AllLoaded(rollbackVer)
+SyncBeforeRemoval == ~indexPresent => AllLoaded(removalVer - 1)
+CurrentRollbackHasTwoTransitions ==
+    (~PreserveRunningPhase /\ ~indexPresent) => removalVer = 3
 RemovalEventuallySynced == step = "Done" => AllLoaded(removalVer)
 
 ==========================================================================
