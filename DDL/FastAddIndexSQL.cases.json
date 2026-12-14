@@ -1,0 +1,459 @@
+{
+  "module": "FastAddIndexSQL",
+  "constants": {
+    "Marker": "d",
+    "EntryKind": "insert",
+    "ReuseValue": true,
+    "FixedLookup": true,
+    "SQLMode": "ondup",
+    "ReadMode": "refresh",
+    "FinishMode": "commit",
+    "InjectBadRollback": false
+  },
+  "invariants": [
+    "TypeOK",
+    "ReadViewCoherent",
+    "SchemaPinned",
+    "CommitUsesCurrentRead",
+    "IndexMatchesRows",
+    "StatementNotDurable",
+    "FailedStatementPreservesPriorWrites",
+    "TransactionRollbackRestoresAll"
+  ],
+  "cases": [
+    {
+      "name": "d-old-read",
+      "constants": {
+        "Marker": "d",
+        "SQLMode": "lookup",
+        "ReadMode": "old",
+        "FixedLookup": false
+      },
+      "checks": [
+        "LookupMatchesReadView"
+      ],
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "d-fresh-read-original",
+      "constants": {
+        "Marker": "d",
+        "SQLMode": "lookup",
+        "FixedLookup": false
+      },
+      "checks": [
+        "LookupMatchesReadView"
+      ],
+      "expect": "LookupMatchesReadView"
+    },
+    {
+      "name": "d-fresh-read-fixed",
+      "constants": {
+        "Marker": "d",
+        "SQLMode": "lookup",
+        "FixedLookup": true
+      },
+      "checks": [
+        "LookupMatchesReadView"
+      ],
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "d-ondup-original",
+      "constants": {
+        "Marker": "d",
+        "FixedLookup": false
+      },
+      "checks": [
+        "SQLResultCorrect"
+      ],
+      "expect": "SQLResultCorrect"
+    },
+    {
+      "name": "d-ondup-fixed",
+      "constants": {
+        "Marker": "d",
+        "FixedLookup": true
+      },
+      "checks": [
+        "SQLResultCorrect"
+      ],
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "d-ignore-insert-original",
+      "constants": {
+        "Marker": "d",
+        "SQLMode": "ignore",
+        "EntryKind": "insert",
+        "ReuseValue": false,
+        "FixedLookup": false
+      },
+      "checks": [
+        "SQLResultCorrect"
+      ],
+      "expect": "SQLResultCorrect"
+    },
+    {
+      "name": "d-ignore-insert-fixed",
+      "constants": {
+        "Marker": "d",
+        "SQLMode": "ignore",
+        "EntryKind": "insert",
+        "ReuseValue": false,
+        "FixedLookup": true
+      },
+      "checks": [
+        "SQLResultCorrect"
+      ],
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "d-ignore-delete-original",
+      "constants": {
+        "Marker": "d",
+        "SQLMode": "ignore",
+        "EntryKind": "delete",
+        "ReuseValue": false,
+        "FixedLookup": false
+      },
+      "checks": [
+        "SQLResultCorrect"
+      ],
+      "expect": "SQLResultCorrect"
+    },
+    {
+      "name": "d-ignore-delete-fixed",
+      "constants": {
+        "Marker": "d",
+        "SQLMode": "ignore",
+        "EntryKind": "delete",
+        "ReuseValue": false,
+        "FixedLookup": true
+      },
+      "checks": [
+        "SQLResultCorrect"
+      ],
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "d-replace-statement-rollback",
+      "constants": {
+        "Marker": "d",
+        "SQLMode": "replace",
+        "FixedLookup": false
+      },
+      "checks": [],
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "d-replace-original-error",
+      "constants": {
+        "Marker": "d",
+        "SQLMode": "replace",
+        "FixedLookup": false
+      },
+      "checks": [
+        "SQLResultCorrect"
+      ],
+      "expect": "SQLResultCorrect"
+    },
+    {
+      "name": "d-replace-fixed",
+      "constants": {
+        "Marker": "d",
+        "SQLMode": "replace",
+        "FixedLookup": true
+      },
+      "checks": [
+        "SQLResultCorrect"
+      ],
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "d-transaction-rollback",
+      "constants": {
+        "Marker": "d",
+        "FinishMode": "rollback",
+        "FixedLookup": false
+      },
+      "checks": [
+        "SQLResultCorrect"
+      ],
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "d-plain-original",
+      "constants": {
+        "Marker": "d",
+        "SQLMode": "plain",
+        "ReuseValue": false,
+        "FixedLookup": false
+      },
+      "checks": [
+        "SQLResultCorrect"
+      ],
+      "expect": "SQLResultCorrect"
+    },
+    {
+      "name": "d-plain-fixed",
+      "constants": {
+        "Marker": "d",
+        "SQLMode": "plain",
+        "ReuseValue": false,
+        "FixedLookup": true
+      },
+      "checks": [
+        "SQLResultCorrect"
+      ],
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "m-old-read",
+      "constants": {
+        "Marker": "m",
+        "SQLMode": "lookup",
+        "ReadMode": "old",
+        "FixedLookup": false
+      },
+      "checks": [
+        "LookupMatchesReadView"
+      ],
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "m-fresh-read-original",
+      "constants": {
+        "Marker": "m",
+        "SQLMode": "lookup",
+        "FixedLookup": false
+      },
+      "checks": [
+        "LookupMatchesReadView"
+      ],
+      "expect": "LookupMatchesReadView"
+    },
+    {
+      "name": "m-fresh-read-fixed",
+      "constants": {
+        "Marker": "m",
+        "SQLMode": "lookup",
+        "FixedLookup": true
+      },
+      "checks": [
+        "LookupMatchesReadView"
+      ],
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "m-ondup-original",
+      "constants": {
+        "Marker": "m",
+        "FixedLookup": false
+      },
+      "checks": [
+        "SQLResultCorrect"
+      ],
+      "expect": "SQLResultCorrect"
+    },
+    {
+      "name": "m-ondup-fixed",
+      "constants": {
+        "Marker": "m",
+        "FixedLookup": true
+      },
+      "checks": [
+        "SQLResultCorrect"
+      ],
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "m-ignore-insert-original",
+      "constants": {
+        "Marker": "m",
+        "SQLMode": "ignore",
+        "EntryKind": "insert",
+        "ReuseValue": false,
+        "FixedLookup": false
+      },
+      "checks": [
+        "SQLResultCorrect"
+      ],
+      "expect": "SQLResultCorrect"
+    },
+    {
+      "name": "m-ignore-insert-fixed",
+      "constants": {
+        "Marker": "m",
+        "SQLMode": "ignore",
+        "EntryKind": "insert",
+        "ReuseValue": false,
+        "FixedLookup": true
+      },
+      "checks": [
+        "SQLResultCorrect"
+      ],
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "m-ignore-delete-original",
+      "constants": {
+        "Marker": "m",
+        "SQLMode": "ignore",
+        "EntryKind": "delete",
+        "ReuseValue": false,
+        "FixedLookup": false
+      },
+      "checks": [
+        "SQLResultCorrect"
+      ],
+      "expect": "SQLResultCorrect"
+    },
+    {
+      "name": "m-ignore-delete-fixed",
+      "constants": {
+        "Marker": "m",
+        "SQLMode": "ignore",
+        "EntryKind": "delete",
+        "ReuseValue": false,
+        "FixedLookup": true
+      },
+      "checks": [
+        "SQLResultCorrect"
+      ],
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "m-replace-statement-rollback",
+      "constants": {
+        "Marker": "m",
+        "SQLMode": "replace",
+        "FixedLookup": false
+      },
+      "checks": [],
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "m-replace-original-error",
+      "constants": {
+        "Marker": "m",
+        "SQLMode": "replace",
+        "FixedLookup": false
+      },
+      "checks": [
+        "SQLResultCorrect"
+      ],
+      "expect": "SQLResultCorrect"
+    },
+    {
+      "name": "m-replace-fixed",
+      "constants": {
+        "Marker": "m",
+        "SQLMode": "replace",
+        "FixedLookup": true
+      },
+      "checks": [
+        "SQLResultCorrect"
+      ],
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "m-transaction-rollback",
+      "constants": {
+        "Marker": "m",
+        "FinishMode": "rollback",
+        "FixedLookup": false
+      },
+      "checks": [
+        "SQLResultCorrect"
+      ],
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "m-plain-original",
+      "constants": {
+        "Marker": "m",
+        "SQLMode": "plain",
+        "ReuseValue": false,
+        "FixedLookup": false
+      },
+      "checks": [
+        "SQLResultCorrect"
+      ],
+      "expect": "SQLResultCorrect"
+    },
+    {
+      "name": "m-plain-fixed",
+      "constants": {
+        "Marker": "m",
+        "SQLMode": "plain",
+        "ReuseValue": false,
+        "FixedLookup": true
+      },
+      "checks": [
+        "SQLResultCorrect"
+      ],
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "bad-statement-rollback-control",
+      "constants": {
+        "SQLMode": "replace",
+        "InjectBadRollback": true,
+        "FixedLookup": false
+      },
+      "checks": [],
+      "expect": "FailedStatementPreservesPriorWrites"
+    },
+    {
+      "name": "d-old-read-fixed",
+      "constants": {
+        "Marker": "d",
+        "SQLMode": "lookup",
+        "ReadMode": "old",
+        "FixedLookup": true
+      },
+      "checks": [
+        "LookupMatchesReadView"
+      ],
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "d-transaction-rollback-fixed",
+      "constants": {
+        "Marker": "d",
+        "FinishMode": "rollback",
+        "FixedLookup": true
+      },
+      "checks": [
+        "SQLResultCorrect"
+      ],
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "m-old-read-fixed",
+      "constants": {
+        "Marker": "m",
+        "SQLMode": "lookup",
+        "ReadMode": "old",
+        "FixedLookup": true
+      },
+      "checks": [
+        "LookupMatchesReadView"
+      ],
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "m-transaction-rollback-fixed",
+      "constants": {
+        "Marker": "m",
+        "FinishMode": "rollback",
+        "FixedLookup": true
+      },
+      "checks": [
+        "SQLResultCorrect"
+      ],
+      "coverage": "NoScenarioReached"
+    }
+  ]
+}

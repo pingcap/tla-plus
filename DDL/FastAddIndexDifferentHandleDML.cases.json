@@ -1,0 +1,67 @@
+{
+  "module": "FastAddIndexDifferentHandleDML",
+  "constants": {
+    "ReadMode": "fresh",
+    "ProbeTiming": "premerge",
+    "Statement": "lookup",
+    "InsertMode": "plain",
+    "PreserveHistory": true
+  },
+  "invariants": [
+    "TypeOK",
+    "ReadViewCoherent",
+    "OldObservationReadOnly",
+    "CommitUsesRefreshedView"
+  ],
+  "cases": [
+    {
+      "name": "premerge-different-delete-wrong-owner",
+      "checks": ["WrongHandleNeverReturned"],
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "premerge-ondup-updates-wrong-c",
+      "constants": {"Statement": "ondup"},
+      "checks": ["ODKUOutcomeCorrect"],
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "premerge-ignore-keeps-owner-delete",
+      "constants": {"InsertMode": "ignore"},
+      "checks": ["WrongHandleNeverReturned"],
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "premerge-ignore-ondup-inserts-row3",
+      "constants": {"InsertMode": "ignore", "Statement": "ondup"},
+      "checks": ["WrongHandleNeverReturned", "ODKUOutcomeCorrect"],
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "premerge-ignore-erased-history-control",
+      "constants": {
+        "InsertMode": "ignore", "Statement": "ondup", "PreserveHistory": false
+      },
+      "checks": ["ODKUOutcomeCorrect"],
+      "expect": "ODKUOutcomeCorrect"
+    },
+    {
+      "name": "running-old-view-observation",
+      "constants": {"ReadMode": "old"},
+      "checks": ["WrongHandleNeverReturned"],
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "postmerge-lookup-control",
+      "constants": {"ProbeTiming": "postmerge"},
+      "checks": ["WrongHandleNeverReturned"],
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "postmerge-ondup-inserts-row3",
+      "constants": {"ProbeTiming": "postmerge", "Statement": "ondup"},
+      "checks": ["WrongHandleNeverReturned", "ODKUOutcomeCorrect"],
+      "coverage": "NoScenarioReached"
+    }
+  ]
+}
