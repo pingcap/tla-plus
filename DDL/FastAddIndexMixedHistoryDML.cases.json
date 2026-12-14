@@ -1,0 +1,33 @@
+{
+  "module": "FastAddIndexMixedHistoryDML",
+  "constants": {"HistoryCase": "A"},
+  "invariants": [
+    "TypeOK", "SnapshotSourceValid", "SourceHistoryBuilt", "FilteredReplayCorrect",
+    "AtomicKeyCleanup", "NormalMatchesRows", "SchemaPinned",
+    "ReadViewsCoherent"
+  ],
+  "cases": [
+    {
+      "name": "mixed-a-post-delete",
+      "checks": ["PostDeleteNoOwner"],
+      "coverage": "NoDeleteProbeReached"
+    },
+    {
+      "name": "mixed-a-post-reuse",
+      "checks": ["PostDeleteNoOwner", "PostReuseCorrectOwner"],
+      "coverage": "NoReuseProbeReached"
+    },
+    {
+      "name": "mixed-b-post-delete-stale-h2",
+      "constants": {"HistoryCase": "B"},
+      "checks": ["PostDeleteNoOwner"],
+      "expect": "PostDeleteNoOwner"
+    },
+    {
+      "name": "mixed-b-post-reuse-stale-h2",
+      "constants": {"HistoryCase": "B"},
+      "checks": ["PostReuseCorrectOwner"],
+      "expect": "PostReuseCorrectOwner"
+    }
+  ]
+}

@@ -1,0 +1,45 @@
+{
+  "module": "FastAddIndexDifferentHandleDML",
+  "constants": {
+    "ReadMode": "fresh",
+    "ProbeTiming": "premerge",
+    "Statement": "lookup"
+  },
+  "invariants": [
+    "TypeOK",
+    "ReadViewCoherent",
+    "OldObservationReadOnly",
+    "CommitUsesRefreshedView"
+  ],
+  "cases": [
+    {
+      "name": "premerge-different-delete-wrong-owner",
+      "checks": ["WrongHandleNeverReturned"],
+      "expect": "WrongHandleNeverReturned"
+    },
+    {
+      "name": "premerge-ondup-updates-wrong-c",
+      "constants": {"Statement": "ondup"},
+      "checks": ["ODKUOutcomeCorrect"],
+      "expect": "ODKUOutcomeCorrect"
+    },
+    {
+      "name": "running-old-view-observation",
+      "constants": {"ReadMode": "old"},
+      "checks": ["WrongHandleNeverReturned"],
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "postmerge-lookup-control",
+      "constants": {"ProbeTiming": "postmerge"},
+      "checks": ["WrongHandleNeverReturned"],
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "postmerge-ondup-inserts-row3",
+      "constants": {"ProbeTiming": "postmerge", "Statement": "ondup"},
+      "checks": ["WrongHandleNeverReturned", "ODKUOutcomeCorrect"],
+      "coverage": "NoScenarioReached"
+    }
+  ]
+}

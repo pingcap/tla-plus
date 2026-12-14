@@ -179,6 +179,6 @@ ExpectedCommittedRows ==
 IndexMatchesRows ==
     phase \in {"reinserted", "public"} =>
       \A v \in Values :
-        (normalOwner[v] = None) <=> ~(\E h \in Handles : rows[h] = v)
+        /\ (normalOwner[v] = None) <=> ~(\E h \in Handles : rows[h] = v)
         /\ (normalOwner[v] # None => rows[normalOwner[v]] = v)
 =============================================================================

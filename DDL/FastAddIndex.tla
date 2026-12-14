@@ -78,26 +78,33 @@ CurrentTemp(r, v) ==
     IF UniqueIndex /\ latestTemp[v] # <<r, v>>
     THEN "absent" ELSE tempIndex[<<r, v>>]
 TempLive(r, v) == CurrentTemp(r, v) \in {"dAdd", "bAdd", "mAdd"}
-\* Inapplicable/Public readers use only the normal key. Earlier readers consult
-\* the temp key. When its current delete has the same handle as the normal key,
+\* Inapplicable/Public readers use only the normal key. Earlier unique readers
+\* use the current temp insert, or check the normal owner's row when a temp
+\* delete names a different handle. When a delete has the same normal handle,
 \* an mDelete cannot hide that key; a dDelete cannot hide it from a Merging
 \* reader. A bDelete, or a dDelete read before Merging, can hide a stale key.
 \* The pre-fix lookup incorrectly hid the normal key for every delete marker.
 NormalLive(ver, r, v) ==
-    <<r, v>> \in normalIndex /\
-    (ver >= 6 \/
-     CurrentTemp(r, v) \notin {"dDelete", "bDelete", "mDelete"} \/
-     (~PreFixDuplicateLookup /\
-      (CurrentTemp(r, v) = "mDelete" \/
-       (CurrentTemp(r, v) = "dDelete" /\ ver \in {4, 5}))))
-VisibleOtherOwner(ver, r, v) ==
-    \E q \in Rows \ {r} :
+    LET current == IF UniqueIndex THEN latestTemp[v] ELSE <<r, v>>
+        mark == IF current \in Pairs THEN tempIndex[current] ELSE "absent"
+    IN <<r, v>> \in normalIndex /\
+       (ver >= 6 \/
+        IF UniqueIndex /\ mark \in {"dAdd", "bAdd", "mAdd"} THEN FALSE
+        ELSE IF UniqueIndex /\ mark \in {"dDelete", "bDelete", "mDelete"}
+                /\ current[1] # r THEN rows[r] # NoValue
+        ELSE mark \notin {"dDelete", "bDelete", "mDelete"} \/
+             (~PreFixDuplicateLookup /\
+              (mark = "mDelete" \/ (mark = "dDelete" /\ ver \in {4, 5}))))
+VisibleOwners(ver, v) ==
+    {q \in Rows :
         NormalLive(ver, q, v) \/
-        (ver \in {2, 3, 4, 5} /\ TempLive(q, v))
-UniqueCandidate(c, r, v) ==
+        (ver \in {2, 3, 4, 5} /\ TempLive(q, v))}
+UniqueCandidate(c, v) ==
     IF ~UniqueIndex \/ SkipUniqueCheck \/ v = NoValue \/
        txnVersion[c] < 2 THEN TRUE
-    ELSE /\ ~VisibleOtherOwner(txnVersion[c], r, v)
+    \* index.Create rejects every returned duplicate handle, including the
+    \* candidate's own handle when a stale temp insert survived schema sync.
+    ELSE /\ VisibleOwners(txnVersion[c], v) = {}
          /\ (valueLock[v] = NoClient \/ valueLock[v] = c)
 IngestConflict(r) ==
     snapshot[r] # NoValue /\
@@ -308,7 +315,7 @@ CommitTxn(c, r, v) ==
     /\ ~txnPrepared[c]
     /\ (~UniqueIndex \/ v = txnNewValue[c])
     /\ SchemaCheckPass(c)
-    /\ UniqueCandidate(c, r, v)
+    /\ UniqueCandidate(c, v)
     /\ ApplyCommit(c, r, v)
 
 \* For 1PC this represents a request in flight, not a second TiKV phase.
@@ -321,7 +328,7 @@ PrewriteTxn(c, r, v) ==
     /\ (~UniqueIndex \/ v = txnNewValue[c])
     /\ txnValid[c]
     /\ SchemaCheckPass(c)
-    /\ UniqueCandidate(c, r, v)
+    /\ UniqueCandidate(c, v)
     /\ v \in Values \cup {NoValue}
     /\ v # rows[r]
     /\ txnPrepared' = [txnPrepared EXCEPT ![c] = TRUE]
@@ -337,7 +344,7 @@ FinishTxn(c) ==
     /\ txnPrepared[c]
     /\ (CommitMode # "2PC" \/ SchemaCheckPass(c))
     /\ (CommitMode # "2PC" \/
-         UniqueCandidate(c, txnRow[c], txnNewValue[c]))
+         UniqueCandidate(c, txnNewValue[c]))
     /\ ApplyCommit(c, txnRow[c], txnNewValue[c])
 
 TakeSnapshot ==
@@ -396,7 +403,7 @@ PublishMerging ==
 \* normal key belongs to another live row. The historical toggle retains it.
 \* tempIndex keeps replay work; latestTemp is the stored key seen by readers.
 \* m* records were double written; d* came from DeleteOnly or WriteOnly and
-\* are discarded. PreFixWriteOnlyBackfill reproduces the old b* behavior.
+\* are skipped during replay. PreFixWriteOnlyBackfill reproduces old b* writes.
 MergePair(p) ==
     /\ stage = 5
     /\ ~ddlRejected
@@ -500,6 +507,24 @@ NoDuplicateRows ==
     \A r1, r2 \in Rows :
         r1 = r2 \/ rows[r1] = NoValue \/ rows[r1] # rows[r2]
 SuccessHasNoDuplicates == stage < 6 \/ NoDuplicateRows
+\* FetchDuplicatedHandleForTempIndexKey returns the current temp insert's
+\* handle without consulting an older normal entry for the same unique value.
+CurrentTempInsertWins ==
+    UniqueIndex =>
+      \A p \in Pairs :
+        (latestTemp[p[2]] = p /\ TempLive(p[1], p[2])) =>
+          \A ver \in {2, 3, 4, 5} :
+            VisibleOwners(ver, p[2]) = {p[1]}
+\* A delete for another handle falls back to the normal owner's row. An
+\* absent owner must not prevent reuse of the indexed value.
+DifferentHandleDeleteChecksRow ==
+    UniqueIndex =>
+      \A p \in Pairs :
+        (latestTemp[p[2]] = p /\
+         tempIndex[p] \in {"dDelete", "bDelete", "mDelete"}) =>
+          \A r \in Rows \ {p[1]}, ver \in {2, 3, 4, 5} :
+            NormalLive(ver, r, p[2]) <=>
+              (<<r, p[2]>> \in normalIndex /\ rows[r] # NoValue)
 \* A unique temp key can contain history for multiple handles. Retiring one
 \* replayable record also removes the current record for that value from storage.
 OtherCurrentHistory(p) ==
