@@ -1,4 +1,5 @@
 states/
+docs/superpowers/
 *.out
 *.tlaps
 **/*.toolbox/*/

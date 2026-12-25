@@ -1,0 +1,284 @@
+{
+  "module": "FastAddIndexHistoryDML",
+  "constants": {
+    "HistoryCase": "dOnlyInsert",
+    "ReuseValue": true,
+    "FixedLookup": true
+  },
+  "invariants": [
+    "TypeOK",
+    "SnapshotConsistent",
+    "BuiltHistoryMatchesScenario",
+    "FilteredReplayMatchesScenario",
+    "MergedOwnerMatchesRows",
+    "PhysicalKeyCleanupCorrect",
+    "RejectedMergeUnchanged",
+    "ReaderSchemaPinned",
+    "CurrentReadCoherent",
+    "NoFalseDuplicateAfterMerge",
+    "CurrentOwnerReturnedAfterMerge",
+    "DifferentHandleDeleteOwnerCorrect"
+  ],
+  "cases": [
+    {
+      "name": "history-d-only-insert-no-owner-original",
+      "constants": {
+        "HistoryCase": "dOnlyInsert",
+        "ReuseValue": false,
+        "FixedLookup": false
+      },
+      "expect": "NoFalseDuplicateAfterMerge"
+    },
+    {
+      "name": "history-d-only-insert-no-owner-fixed",
+      "constants": {
+        "HistoryCase": "dOnlyInsert",
+        "ReuseValue": false,
+        "FixedLookup": true
+      },
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "history-d-only-insert-new-owner-original",
+      "constants": {
+        "HistoryCase": "dOnlyInsert",
+        "ReuseValue": true,
+        "FixedLookup": false
+      },
+      "expect": "CurrentOwnerReturnedAfterMerge"
+    },
+    {
+      "name": "history-d-only-insert-new-owner-fixed",
+      "constants": {
+        "HistoryCase": "dOnlyInsert",
+        "ReuseValue": true,
+        "FixedLookup": true
+      },
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "history-m-only-insert-no-owner-original",
+      "constants": {
+        "HistoryCase": "mOnlyInsert",
+        "ReuseValue": false,
+        "FixedLookup": false
+      },
+      "expect": "NoFalseDuplicateAfterMerge"
+    },
+    {
+      "name": "history-m-only-insert-no-owner-fixed",
+      "constants": {
+        "HistoryCase": "mOnlyInsert",
+        "ReuseValue": false,
+        "FixedLookup": true
+      },
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "history-m-only-insert-new-owner-original",
+      "constants": {
+        "HistoryCase": "mOnlyInsert",
+        "ReuseValue": true,
+        "FixedLookup": false
+      },
+      "expect": "CurrentOwnerReturnedAfterMerge"
+    },
+    {
+      "name": "history-m-only-insert-new-owner-fixed",
+      "constants": {
+        "HistoryCase": "mOnlyInsert",
+        "ReuseValue": true,
+        "FixedLookup": true
+      },
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "history-b-overwritten-m-insert-no-owner-original",
+      "constants": {
+        "HistoryCase": "bOverwrittenByMInsert",
+        "ReuseValue": false,
+        "FixedLookup": false
+      },
+      "expect": "NoFalseDuplicateAfterMerge"
+    },
+    {
+      "name": "history-b-overwritten-m-insert-no-owner-fixed",
+      "constants": {
+        "HistoryCase": "bOverwrittenByMInsert",
+        "ReuseValue": false,
+        "FixedLookup": true
+      },
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "history-b-overwritten-m-insert-new-owner-original",
+      "constants": {
+        "HistoryCase": "bOverwrittenByMInsert",
+        "ReuseValue": true,
+        "FixedLookup": false
+      },
+      "expect": "CurrentOwnerReturnedAfterMerge"
+    },
+    {
+      "name": "history-b-overwritten-m-insert-new-owner-fixed",
+      "constants": {
+        "HistoryCase": "bOverwrittenByMInsert",
+        "ReuseValue": true,
+        "FixedLookup": true
+      },
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "history-d-then-b-no-owner",
+      "constants": {
+        "HistoryCase": "dThenB",
+        "ReuseValue": false
+      },
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "history-d-then-b-new-owner",
+      "constants": {
+        "HistoryCase": "dThenB",
+        "ReuseValue": true
+      },
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "history-b-then-m-no-owner",
+      "constants": {
+        "HistoryCase": "bThenM",
+        "ReuseValue": false
+      },
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "history-b-then-m-new-owner",
+      "constants": {
+        "HistoryCase": "bThenM",
+        "ReuseValue": true
+      },
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "history-skipped-b-delete-no-owner",
+      "constants": {
+        "HistoryCase": "skippedBDelete",
+        "ReuseValue": false
+      },
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "history-skipped-b-delete-new-owner",
+      "constants": {
+        "HistoryCase": "skippedBDelete",
+        "ReuseValue": true
+      },
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "history-b-delete-then-insert-no-owner",
+      "constants": {
+        "HistoryCase": "bDeleteThenInsert",
+        "ReuseValue": false
+      },
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "history-b-delete-then-insert-new-owner",
+      "constants": {
+        "HistoryCase": "bDeleteThenInsert",
+        "ReuseValue": true
+      },
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "history-b-mixed-deletes-no-owner",
+      "constants": {
+        "HistoryCase": "bMixedDeletes",
+        "ReuseValue": false
+      },
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "history-b-mixed-deletes-new-owner",
+      "constants": {
+        "HistoryCase": "bMixedDeletes",
+        "ReuseValue": true
+      },
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "history-b-overwritten-m-delete-no-owner-original",
+      "constants": {
+        "HistoryCase": "bOverwrittenByMDelete",
+        "ReuseValue": false,
+        "FixedLookup": false
+      },
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "history-b-overwritten-m-delete-no-owner-fixed",
+      "constants": {
+        "HistoryCase": "bOverwrittenByMDelete",
+        "ReuseValue": false,
+        "FixedLookup": true
+      },
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "history-b-overwritten-m-delete-new-owner-original",
+      "constants": {
+        "HistoryCase": "bOverwrittenByMDelete",
+        "ReuseValue": true,
+        "FixedLookup": false
+      },
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "history-b-overwritten-m-delete-new-owner-fixed",
+      "constants": {
+        "HistoryCase": "bOverwrittenByMDelete",
+        "ReuseValue": true,
+        "FixedLookup": true
+      },
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "history-different-handle-wrong-value-original",
+      "constants": {
+        "HistoryCase": "differentHandleMoved",
+        "ReuseValue": false,
+        "FixedLookup": false
+      },
+      "expect": "DifferentHandleDeleteOwnerCorrect"
+    },
+    {
+      "name": "history-different-handle-wrong-value-fixed",
+      "constants": {
+        "HistoryCase": "differentHandleMoved",
+        "ReuseValue": false,
+        "FixedLookup": true
+      },
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "history-different-handle-missing-row-original",
+      "constants": {
+        "HistoryCase": "differentHandleMissing",
+        "ReuseValue": false,
+        "FixedLookup": false
+      },
+      "coverage": "NoScenarioReached"
+    },
+    {
+      "name": "history-different-handle-missing-row-fixed",
+      "constants": {
+        "HistoryCase": "differentHandleMissing",
+        "ReuseValue": false,
+        "FixedLookup": true
+      },
+      "coverage": "NoScenarioReached"
+    }
+  ]
+}
