@@ -41,10 +41,12 @@ OwnerDeletedBeforeCurrent(history, owner, schemaVer) ==
 \* The value parameter labels this physical-key scope and is
 \* intentionally unused by the source helper. Consumers can compare
 \* rowValues[result] with value in an independent row-based oracle.
-\* Schemas 0/1 and 6+ use the normal key; schemas 2..5 read the temp key.
+\* getKeysNeedCheck skips non-writable indexes. Schemas 2..5 probe the
+\* temporary key and schemas 6+ use only the normal key.
 DuplicateHandle(schemaVer, value, normalOwner, tempHistory,
                 rowValues, noHandle, noValue) ==
-    IF schemaVer < 2 \/ schemaVer >= 6 THEN normalOwner
+    IF schemaVer < 2 THEN noHandle
+    ELSE IF schemaVer >= 6 THEN normalOwner
     ELSE LET current == CurrentTemp(tempHistory, noHandle)
              normalKeyIsCurrent == current.marker = "m" \/
                  (current.marker = "d" /\ schemaVer \in {4, 5})

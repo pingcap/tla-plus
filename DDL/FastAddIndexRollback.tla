@@ -56,16 +56,15 @@ FirstConversion ==
     /\ UNCHANGED <<backfillState, loaded, removalVer, indexPresent,
                    preexistingMarker, rollbackWriteMarker, rollbackWriteState>>
 
-\* The ingest error path can call the converter again in the same step.
-\* Without the guard, the earlier direct DeleteReorganization path publishes
-\* another version. Current DeleteOnly is unchanged, so updateVersionAndTableInfo
-\* returns zero and overwrites the step outcome that must synchronize version 1.
+\* Local ingest may request conversion again after runReorgJobAndHandleErr.
+\* convertAddIdxJob2RollbackJob returns the recorded step version if already
+\* rolling back. Without that guard, unchanged DeleteOnly metadata returns 0.
 SecondConversion ==
     /\ step = "InStep"
     /\ conversionCalls = 1
     /\ step' = "InStep"
     /\ conversionCalls' = 2
-    /\ IF PreserveFirstConversion
+    /\ IF PreserveFirstConversion /\ job = "Rollingback"
           THEN UNCHANGED <<indexState, rollbackVer, stepOutcomeVer>>
           ELSE /\ indexState' = "DeleteOnly"
                /\ rollbackVer' = IF PreserveRunningPhase THEN rollbackVer + 1
@@ -93,7 +92,8 @@ SyncRollbackNode(n) ==
 
 FinishRollbackSync ==
     /\ step = "Published"
-    /\ AllLoaded(rollbackVer)
+    \* The scheduler skips the wait when the step returns version zero.
+    /\ AllLoaded(stepOutcomeVer)
     /\ step' = "Synced"
     /\ UNCHANGED <<job, indexState, backfillState, conversionCalls,
                    rollbackVer, stepOutcomeVer, loaded, removalVer, indexPresent,
@@ -205,15 +205,17 @@ TypeOK ==
 CurrentRollbackStartsDeleteOnly ==
     (job = "Rollingback" /\ removalVer = 0) => indexState = "DeleteOnly"
 FirstTransitionStable ==
-    (conversionCalls = 2 /\ job = "Rollingback") =>
+    job = "Rollingback" =>
        /\ rollbackVer = 1
-       /\ stepOutcomeVer = 1
+       /\ stepOutcomeVer = rollbackVer
        /\ (removalVer = 0 => indexState = InitialRollbackState)
 RollbackDMLMarkerMatchesSchema ==
     CASE rollbackWriteState = "DeleteOnly" -> rollbackWriteMarker = "d"
       [] rollbackWriteState = "DeleteReorganization" -> rollbackWriteMarker = "b"
       [] OTHER -> rollbackWriteMarker = "none"
 ExistingMarkerRetained == preexistingMarker = "b"
+SyncBeforeDrop ==
+    (step = "Synced" /\ indexState = "DeleteOnly") => AllLoaded(rollbackVer)
 SyncBeforeRemoval == ~indexPresent => AllLoaded(removalVer - 1)
 CurrentRollbackHasTwoTransitions ==
     (~PreserveRunningPhase /\ ~indexPresent) => removalVer = 3

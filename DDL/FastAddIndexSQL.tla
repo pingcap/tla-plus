@@ -5,7 +5,7 @@ EXTENDS FastAddIndexLookup
 \* Normal non-pipelined pessimistic RR with in-place constraint checks.
 \* Old read views are observations only. Writes follow an explicit refresh
 \* after the newer writer finishes; no further concurrent writes are allowed.
-\* FixedLookup=TRUE is PR #74429 at commit 84ff159a69;
+\* FixedLookup=TRUE uses the current temporary-key lookup;
 \* FALSE preserves historical lookup and IGNORE behavior as a control.
 CONSTANTS Marker, EntryKind, ReuseValue, FixedLookup, SQLMode, ReadMode,
           FinishMode, InjectBadRollback

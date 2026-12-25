@@ -1,12 +1,12 @@
 --------------------------- MODULE FastAddIndex ---------------------------
-EXTENDS Integers, FiniteSets, TLC
+EXTENDS Integers, FiniteSets, Sequences, TLC
 
 \* A bounded, single-index abstraction of TiDB fast add-index.
 \* PreFixWriteOnlyBackfill=TRUE models the bug fixed by pingcap/tidb#74297.
 \* PreFixDuplicateLookup=TRUE models the same-handle tombstone lookup before
 \* pingcap/tidb#74429.
 \* PreFixRetainedTempInsertLookup=TRUE trusts retained d/m inserts before the
-\* current-PR fix that reads the normal key once its contents are authoritative.
+\* fix in #74429 that reads the normal key once its contents are authoritative.
 \* PreFixSkippedTempCleanup=TRUE retains skipped temporary history before
 \* the merge-worker cleanup fix in pingcap/tidb#74429.
 \* Each row has either one indexed value or no row. A pair is <<row, value>>.
@@ -46,17 +46,17 @@ Stages == 0..7
 VARIABLES stage, loaded, acknowledged, txnVersion, txnRow, txnValid,
           txnPrepared, txnNewValue, rowLock, valueLock,
           rows, snapshot,
-          snapshotTaken, ingestPending, normalIndex, tempIndex, latestTemp, mergeSeen,
+          snapshotTaken, ingestPending, normalIndex, tempIndex, tempOrder, mergeSeen,
           ddlRejected
 vars == <<stage, loaded, acknowledged, txnVersion, txnRow, txnValid,
           txnPrepared, txnNewValue, rowLock, valueLock,
           rows, snapshot,
-          snapshotTaken, ingestPending, normalIndex, tempIndex, latestTemp, mergeSeen,
+          snapshotTaken, ingestPending, normalIndex, tempIndex, tempOrder, mergeSeen,
           ddlRejected>>
 nonRejectVars ==
     <<stage, loaded, acknowledged, txnVersion, txnRow, txnValid,
       txnPrepared, txnNewValue, rowLock, valueLock, rows, snapshot,
-      snapshotTaken, ingestPending, normalIndex, tempIndex, latestTemp, mergeSeen>>
+      snapshotTaken, ingestPending, normalIndex, tempIndex, tempOrder, mergeSeen>>
 
 PairFor(r, v) == IF v = NoValue THEN {} ELSE {<<r, v>>}
 \* A non-NULL unique key has one value and stores its owning row handle.
@@ -72,16 +72,23 @@ IndexDeleteKey(i, r, v) ==
 \* that skip duplicate checking. The map abstracts the retained encoded history.
 TempWrite(t, r, v, mark) ==
     IF v = NoValue THEN t ELSE [t EXCEPT ![<<r, v>>] = mark]
-LatestTempWrite(t, r, v) ==
-    IF v = NoValue THEN t ELSE [t EXCEPT ![v] = <<r, v>>]
+\* FilterOverwritten keeps the last occurrence of each handle in order.
+\* Maintaining that order on write bounds the history without changing
+\* the current marker, the reverse owner scan, or the order of replay.
+TempOrderWrite(t, r, v) ==
+    IF ~UniqueIndex \/ v = NoValue THEN t
+    ELSE [t EXCEPT ![v] = Append(SelectSeq(@, LAMBDA q: q # r), r)]
+LatestTemp(v) ==
+    IF tempOrder[v] = <<>> THEN NoClient
+    ELSE <<tempOrder[v][Len(tempOrder[v])], v>>
 WriteOnlyDeleteMark == IF PreFixWriteOnlyBackfill THEN "bDelete" ELSE "dDelete"
 WriteOnlyAddMark == IF PreFixWriteOnlyBackfill THEN "bAdd" ELSE "dAdd"
 ExpectedIndex == UNION {PairFor(r, rows[r]) : r \in Rows}
 AllAcknowledged == \A n \in Nodes : acknowledged[n] = stage
-\* Unique temporary keys are keyed by value, so a newer record for another
-\* handle supersedes this pair for duplicate lookup.
+\* Lookup starts at the last physical record even when it is a DELETE
+\* for another handle and an earlier INSERT has not been backfilled yet.
 CurrentTemp(r, v) ==
-    IF UniqueIndex /\ latestTemp[v] # <<r, v>>
+    IF UniqueIndex /\ LatestTemp(v) # <<r, v>>
     THEN "absent" ELSE tempIndex[<<r, v>>]
 TempLive(r, v) == CurrentTemp(r, v) \in {"dAdd", "bAdd", "mAdd"}
 NormalKeyIsCurrent(ver, mark) ==
@@ -102,15 +109,14 @@ OwnerHistoryDeletesNormal(ver, r, v) ==
 \* use the normal key for m inserts, and for d inserts read with double-write
 \* schema; other temp inserts return their stored handle. A temp delete naming
 \* a different handle checks the normal owner's retained history, then its row.
-\* With the same handle,
-\* an mDelete cannot hide that key; a dDelete cannot hide it from a Merging
-\* reader. A bDelete, or a dDelete read before Merging, can hide a stale key.
+\* For the same handle, mDelete cannot hide the key. A dDelete hides it
+\* only for WriteOnly and Running readers. A bDelete always hides it.
 \* The pre-fix lookup incorrectly hid the normal key for every delete marker.
 NormalLive(ver, r, v) ==
-    LET current == IF UniqueIndex THEN latestTemp[v] ELSE <<r, v>>
+    LET current == IF UniqueIndex THEN LatestTemp(v) ELSE <<r, v>>
         mark == IF current \in Pairs THEN tempIndex[current] ELSE "absent"
     IN <<r, v>> \in normalIndex /\
-       (ver >= 6 \/
+       (ver \notin {2, 3, 4, 5} \/
         IF UniqueIndex /\ mark \in {"dAdd", "bAdd", "mAdd"}
         THEN ~PreFixRetainedTempInsertLookup /\ NormalKeyIsCurrent(ver, mark)
         ELSE IF UniqueIndex /\ mark \in {"dDelete", "bDelete", "mDelete"}
@@ -133,21 +139,39 @@ UniqueCandidate(c, v) ==
 IngestConflict(r) ==
     snapshot[r] # NoValue /\
     \E q \in Rows \ {r} : <<q, snapshot[r]>> \in normalIndex
-PendingDelete(r, v) ==
-    tempIndex[<<r, v>>] = "bDelete" /\ <<r, v>> \notin mergeSeen
-MergeAddReady(p) ==
-    \A q \in Rows \ {p[1]} : ~PendingDelete(q, p[2])
-MergeConflict(p) ==
-    tempIndex[p] = "bAdd" /\ MergeAddReady(p) /\
-    \E q \in Rows \ {p[1]} : <<q, p[2]>> \in normalIndex
-SkipBackfillDelete(p) ==
-    UniqueIndex /\
-    \E q \in Rows \ {p[1]} :
-        <<q, p[2]>> \in normalIndex /\ rows[q] # NoValue
-RetiresTempKey(p) ==
-    tempIndex[p] = "bAdd" \/
-    (tempIndex[p] = "bDelete" /\
-     ~(PreFixSkippedTempCleanup /\ SkipBackfillDelete(p)))
+\* A unique physical key covers every handle for one value. A non-unique
+\* key includes the handle. Check the batch before applying any mutations.
+KeyPairs(p) == IF UniqueIndex THEN Rows \X {p[2]} ELSE {p}
+Replayable(p) == tempIndex[p] \in {"bAdd", "bDelete"}
+ReplayOrder(p) ==
+    LET v == p[2]
+        order == IF UniqueIndex THEN tempOrder[v] ELSE <<p[1]>>
+    IN SelectSeq(order, LAMBDA r: Replayable(<<r, v>>))
+
+\* batchCheckTemporaryUniqueKey removes only matching deletes from its
+\* duplicate-check map. A different missing owner can cause a physical
+\* delete without changing that map, so keep the two results separate.
+ReplayOne(batch, r, v) ==
+    LET pair == <<r, v>>
+        put == tempIndex[pair] = "bAdd"
+        others == {q \in Rows \ {r} : <<q, v>> \in batch.checked}
+        skip == UniqueIndex /\ (IF put THEN pair \in batch.checked
+                                ELSE \E q \in others : rows[q] # NoValue)
+    IN [checked |-> IF put THEN IndexPut(batch.checked, r, v)
+                    ELSE IndexDelete(batch.checked, r, v),
+        result |-> IF skip THEN batch.result
+                   ELSE IF put THEN IndexPut(batch.result, r, v)
+                   ELSE IndexDeleteKey(batch.result, r, v),
+        conflict |-> batch.conflict \/
+                     (UniqueIndex /\ ~SkipUniqueCheck /\ put /\ others # {}),
+        retire |-> batch.retire \/ ~PreFixSkippedTempCleanup \/ ~skip]
+MergeBatch(p) ==
+    LET order == ReplayOrder(p)
+        batch[i \in 0..Len(order)] ==
+            IF i = 0 THEN [checked |-> normalIndex, result |-> normalIndex,
+                           conflict |-> FALSE, retire |-> FALSE]
+            ELSE ReplayOne(batch[i-1], order[i], p[2])
+    IN batch[Len(order)]
 ReleaseValue(c) ==
     IF UniqueIndex /\ txnPrepared[c] /\ txnNewValue[c] # NoValue
     THEN IF valueLock[txnNewValue[c]] = c
@@ -177,7 +201,7 @@ Init ==
     /\ ingestPending = {}
     /\ normalIndex = {}
     /\ tempIndex = [p \in Pairs |-> "absent"]
-    /\ latestTemp = [v \in Values |-> NoClient]
+    /\ tempOrder = [v \in Values |-> <<>>]
     /\ mergeSeen = {}
     /\ ddlRejected = FALSE
 
@@ -188,7 +212,7 @@ Publish(nextStage) ==
     /\ UNCHANGED <<loaded, acknowledged, txnVersion, txnRow, txnValid,
                    txnPrepared, txnNewValue, rowLock, valueLock,
                    rows, snapshot,
-                   snapshotTaken, ingestPending, normalIndex, tempIndex, latestTemp,
+                   snapshotTaken, ingestPending, normalIndex, tempIndex, tempOrder,
                    mergeSeen, ddlRejected>>
 
 SyncNode(n) ==
@@ -197,7 +221,7 @@ SyncNode(n) ==
     /\ UNCHANGED <<stage, acknowledged, txnVersion, txnRow, txnValid,
                    txnPrepared, txnNewValue, rowLock, valueLock,
                    rows, snapshot,
-                   snapshotTaken, ingestPending, normalIndex, tempIndex, latestTemp,
+                   snapshotTaken, ingestPending, normalIndex, tempIndex, tempOrder,
                    mergeSeen, ddlRejected>>
 
 \* MDL waits for old table users. Without MDL, a node reports its loaded
@@ -210,7 +234,7 @@ AckNode(n) ==
     /\ UNCHANGED <<stage, loaded, txnVersion, txnRow, txnValid,
                    txnPrepared, txnNewValue, rowLock, valueLock,
                    rows, snapshot,
-                   snapshotTaken, ingestPending, normalIndex, tempIndex, latestTemp,
+                   snapshotTaken, ingestPending, normalIndex, tempIndex, tempOrder,
                    mergeSeen, ddlRejected>>
 
 \* BeginTxn represents a first DML access. A unique write chooses its target
@@ -230,7 +254,7 @@ BeginTxn(c, r, v) ==
     /\ rowLock' = IF TxnMode = "pessimistic"
                    THEN [rowLock EXCEPT ![r] = c] ELSE rowLock
     /\ UNCHANGED <<stage, loaded, acknowledged, rows, snapshot,
-                   snapshotTaken, ingestPending, normalIndex, tempIndex, latestTemp,
+                   snapshotTaken, ingestPending, normalIndex, tempIndex, tempOrder,
                    mergeSeen, valueLock, ddlRejected>>
 
 \* A read can pin an old schema before the transaction chooses a write. This
@@ -243,7 +267,7 @@ BeginReadTxn(c) ==
     /\ UNCHANGED <<stage, loaded, acknowledged, txnRow,
                    txnPrepared, txnNewValue, rowLock, valueLock, rows,
                    snapshot, snapshotTaken, ingestPending, normalIndex,
-                   tempIndex, latestTemp, mergeSeen, ddlRejected>>
+                   tempIndex, tempOrder, mergeSeen, ddlRejected>>
 
 ChooseTxnWrite(c, r, v) ==
     /\ AllowReadOnlyTxnStart /\ UniqueIndex
@@ -256,7 +280,7 @@ ChooseTxnWrite(c, r, v) ==
                    THEN [rowLock EXCEPT ![r] = c] ELSE rowLock
     /\ UNCHANGED <<stage, loaded, acknowledged, txnVersion, txnValid,
                    txnPrepared, valueLock, rows, snapshot, snapshotTaken,
-                   ingestPending, normalIndex, tempIndex, latestTemp, mergeSeen,
+                   ingestPending, normalIndex, tempIndex, tempOrder, mergeSeen,
                    ddlRejected>>
 
 AbortTxn(c) ==
@@ -271,7 +295,7 @@ AbortTxn(c) ==
                    ELSE rowLock
     /\ valueLock' = ReleaseValue(c)
     /\ UNCHANGED <<stage, loaded, acknowledged, rows, snapshot,
-                   snapshotTaken, ingestPending, normalIndex, tempIndex, latestTemp,
+                   snapshotTaken, ingestPending, normalIndex, tempIndex, tempOrder,
                    mergeSeen, ddlRejected>>
 
 ApplyCommit(c, r, v) ==
@@ -301,34 +325,34 @@ ApplyCommit(c, r, v) ==
     /\ IF ver = 1 THEN
            /\ normalIndex' = normalIndex
            /\ tempIndex' = TempWrite(tempIndex, r, old, "dDelete")
-           /\ latestTemp' = LatestTempWrite(latestTemp, r, old)
+           /\ tempOrder' = TempOrderWrite(tempOrder, r, old)
        ELSE IF ver = 2 THEN
            /\ normalIndex' = normalIndex
            /\ tempIndex' = TempWrite(
                   TempWrite(tempIndex, r, old, WriteOnlyDeleteMark),
                   r, v, WriteOnlyAddMark)
-           /\ latestTemp' = LatestTempWrite(
-                  LatestTempWrite(latestTemp, r, old), r, v)
+           /\ tempOrder' = TempOrderWrite(
+                  TempOrderWrite(tempOrder, r, old), r, v)
        ELSE IF ver = 3 THEN
            /\ normalIndex' = normalIndex
            /\ tempIndex' = TempWrite(
                   TempWrite(tempIndex, r, old, "bDelete"), r, v, "bAdd")
-           /\ latestTemp' = LatestTempWrite(
-                  LatestTempWrite(latestTemp, r, old), r, v)
+           /\ tempOrder' = TempOrderWrite(
+                  TempOrderWrite(tempOrder, r, old), r, v)
        ELSE IF ver \in {4, 5} THEN
            /\ normalIndex' = updated
            /\ tempIndex' = TempWrite(
                   TempWrite(tempIndex, r, old, "mDelete"), r, v, "mAdd")
-           /\ latestTemp' = LatestTempWrite(
-                  LatestTempWrite(latestTemp, r, old), r, v)
+           /\ tempOrder' = TempOrderWrite(
+                  TempOrderWrite(tempOrder, r, old), r, v)
        ELSE IF ver \in {6, 7} THEN
            /\ normalIndex' = updated
            /\ tempIndex' = tempIndex
-           /\ latestTemp' = latestTemp
+           /\ tempOrder' = tempOrder
        ELSE
            /\ normalIndex' = normalIndex
            /\ tempIndex' = tempIndex
-           /\ latestTemp' = latestTemp
+           /\ tempOrder' = tempOrder
     /\ UNCHANGED <<stage, loaded, acknowledged, snapshot, snapshotTaken,
                    ingestPending, mergeSeen, ddlRejected>>
 
@@ -362,7 +386,7 @@ PrewriteTxn(c, r, v) ==
                      THEN [valueLock EXCEPT ![v] = c] ELSE valueLock
     /\ UNCHANGED <<stage, loaded, acknowledged, txnVersion, txnRow,
                    txnValid, rowLock, rows, snapshot, snapshotTaken, ingestPending,
-                   normalIndex, tempIndex, latestTemp, mergeSeen, ddlRejected>>
+                   normalIndex, tempIndex, tempOrder, mergeSeen, ddlRejected>>
 
 FinishTxn(c) ==
     /\ txnPrepared[c]
@@ -382,7 +406,7 @@ TakeSnapshot ==
     /\ ingestPending' = Rows
     /\ UNCHANGED <<stage, loaded, acknowledged, txnVersion, txnRow,
                    txnValid, txnPrepared, txnNewValue, rowLock, valueLock, rows,
-                   normalIndex, tempIndex, latestTemp, mergeSeen, ddlRejected>>
+                   normalIndex, tempIndex, tempOrder, mergeSeen, ddlRejected>>
 
 IngestRow(r) ==
     /\ stage = 3
@@ -393,7 +417,7 @@ IngestRow(r) ==
     /\ ingestPending' = ingestPending \ {r}
     /\ UNCHANGED <<stage, loaded, acknowledged, txnVersion, txnRow,
                    txnValid, txnPrepared, txnNewValue, rowLock, valueLock, rows,
-                   snapshot, snapshotTaken, tempIndex, latestTemp, mergeSeen, ddlRejected>>
+                   snapshot, snapshotTaken, tempIndex, tempOrder, mergeSeen, ddlRejected>>
 
 RejectIngest(r) ==
     /\ stage = 3
@@ -417,52 +441,35 @@ PublishMerging ==
     /\ UNCHANGED <<loaded, acknowledged, txnVersion, txnRow, txnValid,
                    txnPrepared, txnNewValue, rowLock, valueLock,
                    rows, snapshot,
-                   snapshotTaken, ingestPending, normalIndex, tempIndex, latestTemp,
+                   snapshotTaken, ingestPending, normalIndex, tempIndex, tempOrder,
                    mergeSeen, ddlRejected>>
 
-\* The worker makes one pass over temporary index keys. This model keeps the
-\* latest record per row/value and permits any order between distinct pairs.
-\* latestTemp tracks the current record of each unique value for readers.
-\* The fixed worker retires a bDelete even when it skips replay because the
-\* normal key belongs to another live row. The historical toggle retains it.
-\* tempIndex keeps replay work; latestTemp is the stored key seen by readers.
-\* m* records were double written; d* came from DeleteOnly or WriteOnly and
-\* are skipped during replay. PreFixWriteOnlyBackfill reproduces old b* writes.
-MergePair(p) ==
-    /\ stage = 5
+\* Both merge workers process all surviving b records of a physical key
+\* atomically, including when the batch-size limit is one. A rejection
+\* publishes none of the tentative writes. Keys with only d/m records stay.
+MergeKeys == IF UniqueIndex THEN {(CHOOSE r \in Rows : TRUE)} \X Values ELSE Pairs
+MergeKey(p) ==
+    /\ stage = 5 /\ AllAcknowledged
     /\ ~ddlRejected
-    /\ p \in Pairs \ mergeSeen
-    /\ (~UniqueIndex \/ tempIndex[p] # "bAdd" \/ MergeAddReady(p))
-    /\ (~UniqueIndex \/ SkipUniqueCheck \/ ~MergeConflict(p))
+    /\ p \notin mergeSeen
     /\ (EnableMDL \/ SkipAsyncWindow \/ OldPreparedDrained(4))
-    /\ mergeSeen' = mergeSeen \cup {p}
-    /\ latestTemp' = IF UniqueIndex /\ RetiresTempKey(p)
-                     THEN [latestTemp EXCEPT ![p[2]] = NoClient]
-                     ELSE latestTemp
-    /\ IF tempIndex[p] = "bAdd" THEN
-           /\ normalIndex' = IndexPut(normalIndex, p[1], p[2])
-           /\ tempIndex' = [tempIndex EXCEPT ![p] = "absent"]
-       ELSE IF tempIndex[p] = "bDelete" THEN
-           /\ normalIndex' = IF SkipBackfillDelete(p)
-                              THEN normalIndex
-                              ELSE IndexDeleteKey(normalIndex, p[1], p[2])
-           /\ tempIndex' = IF RetiresTempKey(p)
-                            THEN [tempIndex EXCEPT ![p] = "absent"]
-                            ELSE tempIndex
-       ELSE
-           /\ normalIndex' = normalIndex
-           /\ tempIndex' = tempIndex
-    /\ UNCHANGED <<stage, loaded, acknowledged, txnVersion, txnRow,
-                   txnValid, txnPrepared, txnNewValue, rowLock, valueLock, rows,
-                   snapshot, snapshotTaken, ingestPending, ddlRejected>>
-
-RejectMerge(p) ==
-    /\ stage = 5
-    /\ ~ddlRejected
-    /\ p \in Pairs \ mergeSeen
-    /\ UniqueIndex /\ ~SkipUniqueCheck /\ MergeConflict(p)
-    /\ ddlRejected' = TRUE
-    /\ UNCHANGED nonRejectVars
+    /\ LET batch == MergeBatch(p)
+           key == KeyPairs(p)
+       IN IF batch.conflict
+          THEN /\ ddlRejected' = TRUE
+               /\ UNCHANGED nonRejectVars
+          ELSE /\ mergeSeen' = mergeSeen \cup key
+               /\ normalIndex' = batch.result
+               /\ tempOrder' = IF UniqueIndex /\ batch.retire
+                               THEN [tempOrder EXCEPT ![p[2]] = <<>>]
+                               ELSE tempOrder
+               /\ tempIndex' = IF batch.retire
+                               THEN [q \in Pairs |-> IF q \in key THEN "absent"
+                                                     ELSE tempIndex[q]]
+                               ELSE tempIndex
+               /\ UNCHANGED <<stage, loaded, acknowledged, txnVersion, txnRow,
+                              txnValid, txnPrepared, txnNewValue, rowLock, valueLock,
+                              rows, snapshot, snapshotTaken, ingestPending, ddlRejected>>
 
 PublishInapplicable ==
     /\ stage = 5
@@ -491,8 +498,7 @@ Next ==
     \/ \E r \in Rows : IngestRow(r)
     \/ \E r \in Rows : RejectIngest(r)
     \/ PublishReady \/ PublishMerging
-    \/ \E p \in Pairs : MergePair(p)
-    \/ \E p \in Pairs : RejectMerge(p)
+    \/ \E p \in MergeKeys : MergeKey(p)
     \/ PublishInapplicable \/ PublishPublic
 
 Spec == Init /\ [][Next]_vars
@@ -515,7 +521,7 @@ TypeOK ==
     /\ normalIndex \subseteq Pairs
     /\ tempIndex \in [Pairs -> {"absent", "dAdd", "dDelete", "bAdd",
                                "bDelete", "mAdd", "mDelete"}]
-    /\ latestTemp \in [Values -> Pairs \cup {NoClient}]
+    /\ \A v \in Values : tempOrder[v] \in Seq(Rows)
     /\ mergeSeen \subseteq Pairs
     /\ ddlRejected \in BOOLEAN
 
@@ -537,7 +543,7 @@ SuccessHasNoDuplicates == stage < 6 \/ NoDuplicateRows
 CurrentTempInsertWins ==
     UniqueIndex =>
       \A p \in Pairs :
-        (latestTemp[p[2]] = p /\ TempLive(p[1], p[2])) =>
+        (LatestTemp(p[2]) = p /\ TempLive(p[1], p[2])) =>
           \A ver \in {2, 3, 4, 5} :
             TempInsertVisible(ver, p[1], p[2]) =>
               VisibleOwners(ver, p[2]) = {p[1]}
@@ -546,7 +552,7 @@ CurrentTempInsertWins ==
 CurrentMergeInsertUsesNormalOwner ==
     (UniqueIndex /\ ~PreFixRetainedTempInsertLookup) =>
       \A p \in Pairs, ver \in {2, 3, 4, 5} :
-        (latestTemp[p[2]] = p /\ TempLive(p[1], p[2]) /\
+        (LatestTemp(p[2]) = p /\ TempLive(p[1], p[2]) /\
          NormalKeyIsCurrent(ver, tempIndex[p])) =>
           VisibleOwners(ver, p[2]) = {r \in Rows : <<r, p[2]>> \in normalIndex}
 \* A delete for another handle first consults the owner's latest retained entry.
@@ -554,23 +560,19 @@ CurrentMergeInsertUsesNormalOwner ==
 DifferentHandleDeleteChecksRow ==
     UniqueIndex =>
       \A p \in Pairs :
-        (latestTemp[p[2]] = p /\
+        (LatestTemp(p[2]) = p /\
          tempIndex[p] \in {"dDelete", "bDelete", "mDelete"}) =>
           \A r \in Rows \ {p[1]}, ver \in {2, 3, 4, 5} :
             NormalLive(ver, r, p[2]) <=>
               (<<r, p[2]>> \in normalIndex /\
                ~OwnerHistoryDeletesNormal(ver, r, p[2]) /\ rows[r] # NoValue)
-\* A unique temp key can contain history for multiple handles. Retiring one
-\* replayable record also removes the current record for that value from storage.
-OtherCurrentHistory(p) ==
-    \E q \in Pairs :
-        q # p /\ q[2] = p[2] /\ tempIndex[q] # "absent" /\
-        latestTemp[p[2]] = q
+\* A successful merge retires the entire key if any b record survived.
+\* Observe the transition through mergeSeen independently of MergeBatch.
 BadUniqueTempKeyRetirement ==
-    \E p \in Pairs :
-        UniqueIndex /\ RetiresTempKey(p) /\
-        OtherCurrentHistory(p) /\ MergePair(p) /\
-        latestTemp'[p[2]] # NoClient
+    UniqueIndex /\ stage = 5 /\
+    \E p \in mergeSeen' \ mergeSeen :
+        Replayable(p) /\ (tempOrder'[p[2]] # <<>> \/
+            \E q \in KeyPairs(p) : tempIndex'[q] # "absent")
 WholeUniqueTempKeyRetired == [][~BadUniqueTempKeyRetirement]_vars
 \* A Merging transaction can still read after Inapplicable is published.
 \* A retained pre-reorg delete must not hide a later live normal key from it.

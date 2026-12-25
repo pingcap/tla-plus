@@ -98,16 +98,15 @@ SameDeleteUsesSchemaMarker ==
     /\ DuplicateHandle(5, 1, 1, <<Delete(1, "b")>>,
                        Rows, None, NoValue) = None
 PublicIgnoresTemp ==
-    step # 1 \/ DuplicateHandle(6, 1, 1, <<Insert(2, "b")>>,
-                    Rows, None, NoValue) = 1
-PreWriteOnlyUsesNormal ==
     step # 1 \/
-    /\ DuplicateHandle(0, 1, 1, <<Insert(2, "d")>>,
-                       Rows, None, NoValue) = 1
-    /\ DuplicateHandle(1, 1, 1, <<Insert(2, "d")>>,
-                       Rows, None, NoValue) = 1
-    /\ DuplicateHandle(1, 1, None, <<Insert(2, "d")>>,
-                       Rows, None, NoValue) = None
+    \A ver \in {6, 7} :
+        DuplicateHandle(ver, 1, 1, <<Insert(2, "b")>>, Rows, None, NoValue) = 1
+PreWriteOnlySkipsIndex ==
+    step # 1 \/
+    \A ver \in {0, 1} :
+        /\ DuplicateHandle(ver, 1, 1, <<Insert(2, "d")>>,
+                           Rows, None, NoValue) = None
+        /\ DuplicateHandle(ver, 1, 1, <<>>, Rows, None, NoValue) = None
 MissingNormalOwner ==
     step # 1 \/ DuplicateHandle(5, 1, None, <<Delete(2, "d")>>,
                     Rows, None, NoValue) = None

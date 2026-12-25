@@ -53,8 +53,7 @@ SkipOld ==
     /\ s' = [s EXCEPT !.phase = "move"]
 
 \* Running [b] writes leave the normal key pending DDL merge.
-\* Source: TiDB PR #74429 at commit 84ff159a69,
-\* pkg/table/tables/index.go temp-index path.
+\* See pkg/table/tables/index.go, GenTempIdxKeyByState.
 MoveOne ==
     /\ s.phase = "move"
     /\ LET next == [s.db EXCEPT !.rows[1] = 20,
